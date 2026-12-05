@@ -11,6 +11,12 @@ All five Windows targets built successfully.
 | `relay_policy_test.exe` | 7 passed / 0 failed — config defaults, distinct WFP GUIDs/IOCTLs, redirect magic, backend version |
 | `wfp_probe.exe` | read-only; reported `driver: NOT RUNNING (Win32 2)` — expected on a machine without the signed driver |
 
+Android: `./gradlew assembleRelease` succeeded with the local Android SDK
+(API 35 / build-tools 35.0.0); the unsigned APK was signed and verified with
+the inherited development keystore `ci/debug.keystore` and delivered as
+`LinkHelm-WFP-Android-v0.6.0-wfp1.apk`. Phone protocol code was unchanged; only
+product name and version were adapted.
+
 Not executed here: any live network test, the WDK driver build, or driver
 installation (no WDK and no dedicated test VM in this environment).
 
