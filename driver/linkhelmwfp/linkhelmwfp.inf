@@ -1,0 +1,40 @@
+; LinkHelm-WFP connect redirect driver INF. Development template only.
+; Production deployment requires WHQL/HVCI-compatible signing.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=NetService
+ClassGuid={4D36E974-E325-11CE-BFC1-08002BE10318}
+Provider=%ManufacturerName%
+CatalogFile=linkhelmwfp.cat
+DriverVer=12/05/2026,1.0.0.0
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceName%=LinkHelmWfp_Install, Root\LinkHelmWfp
+
+[LinkHelmWfp_Install.NT]
+CopyFiles=DriverFiles
+
+[LinkHelmWfp_Install.NT.Services]
+AddService=LinkHelmWfp,0x00000002,ServiceInstall
+
+[DriverFiles]
+linkhelmwfp.sys
+
+[DestinationDirs]
+DriverFiles=12
+
+[ServiceInstall]
+DisplayName=%ServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\linkhelmwfp.sys
+
+[Strings]
+ManufacturerName="LinkHelm"
+DeviceName="LinkHelm-WFP Connect Redirect"
+ServiceName="LinkHelm-WFP Connect Redirect"
