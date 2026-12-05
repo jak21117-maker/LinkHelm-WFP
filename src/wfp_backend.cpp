@@ -14,6 +14,19 @@
 #define LINKHELM_FWPM_SESSION_FLAG_DYNAMIC 0x00000001u
 #endif
 
+// MinGW's fwpmu.h does not declare the TCP protocol condition GUID; the
+// value matches the Windows SDK (fwpmu.h) and is cross-checked against
+// public WireGuard-Go bindings.
+#ifndef FWPM_CONDITION_IP_PROTOCOL
+static const GUID kLinkHelmIpProtocolCondition = {
+    0x3971ef2b, 0x623e, 0x4f9a,
+    { 0x8c, 0xb1, 0x6e, 0x79, 0xb8, 0x06, 0xb9, 0xa7 } };
+#define FWPM_CONDITION_IP_PROTOCOL kLinkHelmIpProtocolCondition
+#endif
+#ifndef FWP_TCP
+#define FWP_TCP 6  // IPPROTO_TCP (fwptypes.h enum value)
+#endif
+
 namespace linkhelm {
 namespace {
 
@@ -32,24 +45,46 @@ GUID RedirectLayer() { GUID g = LINKHELM_FWPM_LAYER_CONNECT_REDIRECT_V4; return 
 
 WfpBackend::~WfpBackend() { Uninstall(); }
 
-void WfpBackend::CleanupObjects() {
-    // Dependency order: filter -> callout -> sublayer -> provider.
-    if (engine_ && filter_added_)
-        FwpmFilterDeleteById0(engine_, filter_id_);
+void WfpBackend::CleanupObjects(std::wstring* error) {
+    // Dependency order: filter -> callout -> sublayer -> provider. Every
+    // return value is checked: a failed delete is reported, never swallowed
+    // (audit 05/09: a leftover terminating filter could be treated as a
+    // system-wide block).
+    bool ok = true;
+    if (engine_ && filter_added_) {
+        DWORD rc = FwpmFilterDeleteById0(engine_, filter_id_);
+        if (rc != ERROR_SUCCESS) {
+            ok = false;
+            if (error) *error = Err(rc, L"FwpmFilterDeleteById0 (cleanup)");
+        }
+    }
     if (engine_ && callout_added_) {
         GUID key = CalloutKey();
-        FwpmCalloutDeleteByKey0(engine_, &key);
+        DWORD rc = FwpmCalloutDeleteByKey0(engine_, &key);
+        if (rc != ERROR_SUCCESS) {
+            ok = false;
+            if (error) *error = Err(rc, L"FwpmCalloutDeleteByKey0 (cleanup)");
+        }
     }
     if (engine_ && sublayer_added_) {
         GUID key = SubLayerKey();
-        FwpmSubLayerDeleteByKey0(engine_, &key);
+        DWORD rc = FwpmSubLayerDeleteByKey0(engine_, &key);
+        if (rc != ERROR_SUCCESS) {
+            ok = false;
+            if (error) *error = Err(rc, L"FwpmSubLayerDeleteByKey0 (cleanup)");
+        }
     }
     if (engine_ && provider_added_) {
         GUID key = ProviderKey();
-        FwpmProviderDeleteByKey0(engine_, &key);
+        DWORD rc = FwpmProviderDeleteByKey0(engine_, &key);
+        if (rc != ERROR_SUCCESS) {
+            ok = false;
+            if (error) *error = Err(rc, L"FwpmProviderDeleteByKey0 (cleanup)");
+        }
     }
     filter_added_ = callout_added_ = sublayer_added_ = provider_added_ = false;
     filter_id_ = callout_id_ = 0;
+    if (error && ok) error->clear();
 }
 
 bool WfpBackend::Install(uint64_t callout_id, std::wstring* error) {
@@ -142,7 +177,17 @@ bool WfpBackend::Install(uint64_t callout_id, std::wstring* error) {
         filter.providerKey = &provider;
         filter.layerKey = RedirectLayer();
         filter.subLayerKey = sublayer;
-        filter.numFilterConditions = 0;  // the driver applies the fine policy
+        // Audit 05/09 fix: never install a global unconditional rule. The
+        // filter is scoped to TCP at the BFE layer; the driver additionally
+        // skips our own relay process, loopback targets and already-redirected
+        // connections.
+        FWPM_FILTER_CONDITION0 cond[1]{};
+        cond[0].fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+        cond[0].matchType = FWP_MATCH_EQUAL;
+        cond[0].conditionValue.type = FWP_UINT8;
+        cond[0].conditionValue.uint8 = FWP_TCP;  // 6
+        filter.numFilterConditions = 1;
+        filter.filterCondition = cond;
         filter.action.type = FWP_ACTION_CALLOUT_TERMINATING;
         filter.action.calloutKey = callout;
         rc = FwpmFilterAdd0(engine_, &filter, nullptr, &filter_id_);
@@ -168,14 +213,16 @@ fail:
     return false;
 }
 
-void WfpBackend::Uninstall() {
+void WfpBackend::Uninstall(std::wstring* error) {
     if (!engine_) return;
     DWORD rc = FwpmTransactionBegin0(engine_, 0);
     bool in_txn = rc == ERROR_SUCCESS;
-    CleanupObjects();
+    CleanupObjects(error);
     if (in_txn) {
-        if (FwpmTransactionCommit0(engine_) != ERROR_SUCCESS)
+        if (FwpmTransactionCommit0(engine_) != ERROR_SUCCESS) {
+            if (error) *error = L"WFP uninstall transaction commit failed";
             FwpmTransactionAbort0(engine_);
+        }
     }
     FwpmEngineClose0(engine_);
     engine_ = nullptr;

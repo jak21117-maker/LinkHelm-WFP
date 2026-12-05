@@ -1,13 +1,17 @@
 # LinkHelm-WFP
 
-Private fork of **LinkHelm-exp v0.6.0**. The WinDivert packet-capture data
-plane has been removed and replaced with a **Windows Filtering Platform (WFP)
-connection-redirect** backend. The phone (Android) SOCKS5 host is kept.
+Private fork of **LinkHelm-exp v0.6.0** (full baseline). The WinDivert packet-
+capture data plane has been removed and replaced with a **Windows Filtering
+Platform (WFP) connection-redirect** backend. The phone (Android) SOCKS5 host
+is kept.
 
-> **Honest capability statement (v0.6.0-wfp1):** TCP connections from eligible
+> **Honest capability statement (beta0.1.0):** TCP connections from eligible
 > applications are redirected at the WFP connect layer and relayed through the
-> phone SOCKS5 service. DNS and ordinary UDP/QUIC are **NOT verified** in this
-> milestone. The UI shows this explicitly; there is no silent direct egress.
+> phone SOCKS5 service; the UI reports TCP_VERIFIED only after the first
+> redirected session succeeds. DNS runs as an explicit **loopback forwarder
+> service** (engine-internal, 127.0.0.1, port in the log) relayed via the
+> phone's SOCKS5 UDP ASSOCIATE — system DNS settings are never modified.
+> Ordinary UDP/QUIC are **NOT verified** in this milestone.
 
 ## Data path
 
@@ -18,6 +22,10 @@ authorized app
   -> loopback relay on 127.0.0.1:18108 (user mode)
   -> existing SOCKS5 client (RFC 1928/1929)
   -> Android Host -> Internet
+
+DNS (explicit service, not transparent):
+  local app -> 127.0.0.1:15353 UDP -> SOCKS5 UDP ASSOCIATE
+            -> public resolver -> validated reply -> caller
 ```
 
 ## Repository layout
@@ -58,8 +66,10 @@ installed Windows SDK, and a properly signed `linkhelmwfp.sys` placed next to
   crash) removes only LinkHelm-WFP's own objects.
 * No virtual adapter, no route modifications, no system DNS/proxy changes, no
   changes to other products' firewall rules.
-* DNS and UDP paths from v0.6.0 were not carried over. Do not expect domain
-  resolution or QUIC to work through this build without a later milestone.
+* DNS: use the loopback forwarder port (see the log) with any DNS client, or
+  keep native DNS if the current network provides working resolution.
+  Transparent system-wide DNS interception is not implemented.
+* UDP (non-DNS) and QUIC: not carried over to WFP yet.
 
 ## Verification
 

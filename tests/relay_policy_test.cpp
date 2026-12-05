@@ -44,8 +44,8 @@ int main() {
 
     Check(LINKHELM_REDIRECT_MAGIC == 0x4C485746u,
           "relay validates callout ownership by magic");
-    Check(LINKHELM_WFP_VERSION_MAJOR == 1 && LINKHELM_WFP_VERSION_MINOR == 0,
-          "backend version is 1.0 (fresh object namespace)");
+    Check(LINKHELM_WFP_VERSION_MAJOR == 1 && LINKHELM_WFP_VERSION_MINOR == 1,
+          "backend ABI version is 1.1 (beta0.1.0 WDK-contract revision)");
 
     std::printf("\n=== RESULT: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

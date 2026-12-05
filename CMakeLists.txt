@@ -94,3 +94,27 @@ target_compile_options(wfp_probe PRIVATE -fno-rtti -fno-exceptions)
 target_link_libraries(wfp_probe PRIVATE advapi32 ws2_32 wsock32)
 set_target_properties(wfp_probe PROPERTIES
     LINK_FLAGS "-static -static-libgcc -static-libstdc++ -s")
+
+# Restored from the frozen v0.6.0 baseline (audit 09: keep the original
+# protocol semantics and their real-phone test cases).
+add_executable(liveness_probe
+    tests/liveness_probe.cpp
+    src/exp_socks5.cpp)
+target_include_directories(liveness_probe PRIVATE src shared)
+target_compile_definitions(liveness_probe PRIVATE
+    UNICODE _UNICODE _WIN32_WINNT=0x0601 WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(liveness_probe PRIVATE -fno-rtti -fno-exceptions)
+target_link_libraries(liveness_probe PRIVATE ws2_32 wsock32)
+set_target_properties(liveness_probe PROPERTIES
+    LINK_FLAGS "-static -static-libgcc -static-libstdc++ -s")
+
+add_executable(fast_handshake_probe
+    tests/fast_handshake_probe.cpp
+    src/exp_socks5.cpp)
+target_include_directories(fast_handshake_probe PRIVATE src shared)
+target_compile_definitions(fast_handshake_probe PRIVATE
+    UNICODE _UNICODE _WIN32_WINNT=0x0601 WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(fast_handshake_probe PRIVATE -fno-rtti -fno-exceptions)
+target_link_libraries(fast_handshake_probe PRIVATE ws2_32 wsock32)
+set_target_properties(fast_handshake_probe PROPERTIES
+    LINK_FLAGS "-static -static-libgcc -static-libstdc++ -s")

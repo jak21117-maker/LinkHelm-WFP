@@ -34,13 +34,14 @@ public:
     bool Install(uint64_t callout_id, std::wstring* error);
 
     // Remove only the objects created by Install(), then close the session.
-    void Uninstall();
+    // Cleanup errors are reported through *error (engine logs them).
+    void Uninstall(std::wstring* error = nullptr);
 
     bool installed() const { return engine_ != nullptr; }
     uint64_t filter_id() const { return filter_id_; }
 
 private:
-    void CleanupObjects();
+    void CleanupObjects(std::wstring* error = nullptr);
 
     HANDLE engine_ = nullptr;
     bool provider_added_ = false;

@@ -198,11 +198,15 @@ std::string ReplyErrorText(const char* stage, const ReplyRead& rr,
 }
 
 // Bounded dial: one failure exit, accurate stage classification.
+// pre_socket, when valid, is a caller-created socket (used so the WFP
+// redirect records can be attached BEFORE the connect, [R1]); ownership
+// passes to this function on both success and failure paths.
 SOCKET DialWithTimeout(const std::string& phone_ip, uint16_t phone_port,
                        int timeout_ms, std::string* err,
                        int* elapsed_ms = nullptr,
                        uint32_t* local_ip_net = nullptr,
-                       ExpConnectFail* fail = nullptr) {
+                       ExpConnectFail* fail = nullptr,
+                       SOCKET pre_socket = INVALID_SOCKET) {
     auto t0 = std::chrono::steady_clock::now();
     auto ms_since = [&]() { return ElapsedMs(t0); };
     SOCKET s = INVALID_SOCKET;
@@ -213,7 +217,11 @@ SOCKET DialWithTimeout(const std::string& phone_ip, uint16_t phone_port,
         if (s != INVALID_SOCKET) closesocket(s);
         return INVALID_SOCKET;
     };
-    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (pre_socket != INVALID_SOCKET) {
+        s = pre_socket;
+    } else {
+        s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    }
     if (s == INVALID_SOCKET) return fail_exit("socket() failed");
     u_long nb = 1;
     if (ioctlsocket(s, FIONBIO, &nb) == SOCKET_ERROR)
@@ -410,11 +418,30 @@ SOCKET ExpSocks5TcpConnect(const std::string& phone_ip, uint16_t phone_port,
                            ExpSocks5Timing* timing,
                            uint32_t* local_ip_net,
                            ExpConnectFail* fail) {
+    return ExpSocks5TcpConnectPrepared(INVALID_SOCKET, phone_ip, phone_port,
+                                       auth, dst_ip_net, dst_port_net, err,
+                                       timing, local_ip_net, fail);
+}
+
+SOCKET ExpSocks5CreateDialSocket(std::string* err) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET && err)
+        *err = "socket() failed (WSA " + std::to_string(WSAGetLastError()) + ")";
+    return s;
+}
+
+SOCKET ExpSocks5TcpConnectPrepared(SOCKET pre_socket,
+                                   const std::string& phone_ip,
+                                   uint16_t phone_port, const ExpAuth& auth,
+                                   uint32_t dst_ip_net, uint16_t dst_port_net,
+                                   std::string* err, ExpSocks5Timing* timing,
+                                   uint32_t* local_ip_net,
+                                   ExpConnectFail* fail) {
     auto t0 = std::chrono::steady_clock::now();
     if (fail) *fail = ExpConnectFail::None;
     int tcp_ms = 0;
     SOCKET s = DialWithTimeout(phone_ip, phone_port, 3000, err, &tcp_ms,
-                                local_ip_net, fail);
+                                local_ip_net, fail, pre_socket);
     if (s == INVALID_SOCKET) {
         if (timing) { timing->tcp_ms = tcp_ms; timing->total_ms = tcp_ms; }
         return INVALID_SOCKET;

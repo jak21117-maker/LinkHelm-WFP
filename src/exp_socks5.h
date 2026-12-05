@@ -71,6 +71,23 @@ SOCKET ExpSocks5TcpConnect(const std::string& phone_ip, uint16_t phone_port,
                            uint32_t* local_ip_net = nullptr,
                            ExpConnectFail* fail = nullptr);
 
+// --- beta0.1.0 WFP pre-connect contract ([R1], audit 6.1) -----------------
+// The WFP redirect-record attachment must happen on the proxy socket BEFORE
+// any TCP connect on it. Split the dial into: create socket (caller may
+// attach records via SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS here), then run
+// the unchanged dial/handshake/CONNECT pipeline on that socket. No second
+// protocol implementation is introduced; only the socket-acquisition step
+// is exposed.
+SOCKET ExpSocks5CreateDialSocket(std::string* err);
+SOCKET ExpSocks5TcpConnectPrepared(SOCKET pre_socket,
+                                   const std::string& phone_ip,
+                                   uint16_t phone_port, const ExpAuth& auth,
+                                   uint32_t dst_ip_net, uint16_t dst_port_net,
+                                   std::string* err,
+                                   ExpSocks5Timing* timing = nullptr,
+                                   uint32_t* local_ip_net = nullptr,
+                                   ExpConnectFail* fail = nullptr);
+
 // Pipelined greeting + auth + CONNECT in one write; serial fallback is above.
 SOCKET ExpSocks5TcpConnectFast(const std::string& phone_ip, uint16_t phone_port,
                                const ExpAuth& auth, uint32_t dst_ip_net,

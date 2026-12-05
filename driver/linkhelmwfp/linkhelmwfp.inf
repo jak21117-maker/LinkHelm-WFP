@@ -1,13 +1,20 @@
-; LinkHelm-WFP connect redirect driver INF. Development template only.
+; LinkHelm-WFP connect redirect driver INF.
+; Model alignment (audit 04): the driver is loaded as a demand-start kernel
+; service by the user-mode relay (SCM path). This INF performs the package
+; copy + service registration for pnputil/devcon based installation and for
+; the signed driver package; the relay also supports plain SCM creation when
+; LinkHelmWfp.sys sits next to the EXE (dev scenario only, requires test
+; signing enabled on the target machine).
 ; Production deployment requires WHQL/HVCI-compatible signing.
 
 [Version]
 Signature="$WINDOWS NT$"
-Class=NetService
-ClassGuid={4D36E974-E325-11CE-BFC1-08002BE10318}
+Class=SYSTEM
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%ManufacturerName%
 CatalogFile=linkhelmwfp.cat
-DriverVer=12/05/2026,1.0.0.0
+DriverVer=12/05/2026,1.1.0.0
+PnpLockdown=1
 
 [Manufacturer]
 %ManufacturerName%=Standard,NTamd64
@@ -29,12 +36,17 @@ DriverFiles=12
 
 [ServiceInstall]
 DisplayName=%ServiceName%
+Description=%ServiceDescription%
 ServiceType=1
 StartType=3
 ErrorControl=1
 ServiceBinary=%12%\linkhelmwfp.sys
 
+[LinkHelmWfp_Install.NT.Wdf]
+; Intentionally absent: this is a pure WDM callout driver (audit 04).
+
 [Strings]
 ManufacturerName="LinkHelm"
 DeviceName="LinkHelm-WFP Connect Redirect"
-ServiceName="LinkHelm-WFP Connect Redirect"
+ServiceName="LinkHelmWfp"
+ServiceDescription="LinkHelm-WFP WFP connect-redirect callout driver"

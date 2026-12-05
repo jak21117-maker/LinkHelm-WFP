@@ -38,6 +38,12 @@ enum class Verdict {
 struct MatchResult {
     Verdict verdict = Verdict::Invalid;
     int rcode = -1;
+    // Audit 7.2 completion: a non-zero RCODE is a valid DNS answer
+    // (NXDOMAIN is authoritative "no such name"), not a network failure.
+    // Truncation (TC=1) means the caller should retry over TCP; the reply
+    // is still delivered to the caller unmodified.
+    bool truncated = false;   // TC flag set in the reply
+    int answer_count = -1;    // ANCOUNT of the reply
 };
 
 MatchResult MatchReply(const uint8_t* reply, size_t reply_len,

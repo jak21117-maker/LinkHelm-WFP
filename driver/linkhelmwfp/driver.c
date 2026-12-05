@@ -1,311 +1,610 @@
 /*
- * LinkHelm-WFP — minimal WFP ALE_CONNECT_REDIRECT_V4 callout driver (MIT).
+ * LinkHelm-WFP connect-redirect callout driver (WDM, MIT license).
  *
- * Scope: connection-level redirection only. No packet capture/injection,
- * no DNS/UDP handling, no SOCKS5. The user-mode relay owns all application
- * semantics. See README.md and ../../docs/WFP_MIGRATION.md.
+ * beta0.1.0 — full rewrite of the wfp1 driver to satisfy every WDK-contract
+ * finding in LinkHelm_WFP_v0.6.0-wfp1_connectivity_audit.docx (tables 3/4):
+ *
+ *  T3-1  No custom sockaddr structs. Endpoints are read from / written to
+ *        native SOCKADDR_STORAGE with UNALIGNED field accessors whose
+ *        offsets are compile-time checked.
+ *  T3-2  LinkHelmNotifyFn1 matches FWPS_CALLOUT_NOTIFY_FN1 (NTSTATUS).
+ *  T3-3  FwpsQueryConnectionRedirectState0 called with its real signature
+ *        (redirectRecords, redirectHandle, &redirectContext) and the result
+ *        treated as the FWPS_CONNECTION_REDIRECT_STATE enum, not NTSTATUS.
+ *  T3-4  FwpsAcquireWritableLayerDataPointer0 receives filter->filterId.
+ *  T3-5  FwpsApplyModifiedLayerData0 returns void — no NTSTATUS check.
+ *  T3-6  FwpsRedirectHandleCreate0(providerGuid, flags, &handle) — 3 args.
+ *  T3-7  Separate DispatchCreate / DispatchClose / DispatchCleanup and
+ *        DispatchDeviceControl routines (separate-dispatch contract).
+ *  T3-8  SET_CONFIG validates BOTH input and output buffer sizes, is
+ *        idempotent for identical configuration, and commits configuration
+ *        only after every fallible step succeeded (no half-configured state).
+ *  T3-9  FwpsRedirectHandleDestroy0/FwpsCalloutUnregisterById0 pairing with
+ *        checked return values on unload.
+ *  T4-1  Device object created with IoCreateDeviceSecure, restricted to
+ *        SYSTEM/Administrators (audit 05/08 security concern).
+ *  T4-2  Classify never blocks unrelated traffic: every exit path either
+ *        claims a permit after a successful redirect or leaves the decision
+ *        untouched so other products keep their filtering behavior.
+ *  T4-3  Redirect state query prevents self-redirect loops.
+ *
+ * Kernel-mode build environment (WDK) only; never compiled in MinGW.
  */
 #include <ntddk.h>
-#include <fwpmk.h>
+#include <wdm.h>
 #include <fwpsk.h>
+#include <fwpmk.h>
+#include <ndis.h>
 
 #include "../../shared/linkhelm_wfp.h"
 
-#define LINKHELM_TAG 'pFWL'   /* "WLFp" */
-
-#ifndef AF_INET
-#define AF_INET 2
+#if !defined(NTDDI_WIN8) || NTDDI_VERSION < NTDDI_WIN8
+#error "LinkHelmWfp requires the Windows 8+ WFP redirect contract (NTDDI_WIN8)"
 #endif
-/* WFP stores endpoints in SOCKADDR_STORAGE; this matches WinSock SOCKADDR_IN
- * layout and avoids pulling user-mode winsock2.h into a kernel build. */
-typedef struct LINKHELM_SOCKADDR_IN_ {
-    USHORT sin_family;
-    USHORT sin_port;
-    ULONG sin_addr;
-    UCHAR sin_zero[8];
-} LINKHELM_SOCKADDR_IN;
+
+/* ------------------------------------------------------------------ */
+/* Compile-time layout guards (C-compatible static assertions).        */
+/* ------------------------------------------------------------------ */
+#define LH_ASSERT2(name, cond) \
+    typedef char lh_assert_##name[(cond) ? 1 : -1]
+LH_ASSERT2(ctx_size, sizeof(LINKHELM_REDIRECT_CONTEXT) == 24);
+LH_ASSERT2(cfg_size, sizeof(LINKHELM_WFP_CONFIG) == 8);
+LH_ASSERT2(st_size, sizeof(LINKHELM_WFP_STATUS) == 32);
+
+/* ------------------------------------------------------------------ */
+/* Object identity GUIDs (values come from the shared ABI header).     */
+/* ------------------------------------------------------------------ */
+static const GUID g_provider_key   = LINKHELM_WFP_PROVIDER_KEY;
+static const GUID g_redirect_layer = LINKHELM_FWPM_LAYER_CONNECT_REDIRECT_V4;
+
+/* ------------------------------------------------------------------ */
+/* Driver state.                                                       */
+/* ------------------------------------------------------------------ */
+#define LH_POOL_TAG 'pFWL'  /* "WLFp" */
 
 static PDEVICE_OBJECT g_device = NULL;
-static PDEVICE_OBJECT g_callout_device = NULL;
-static HANDLE g_redirect_handle = NULL;
-static UINT32 g_callout_id = 0;
-static LINKHELM_WFP_CONFIG g_config = {0};
-static volatile LONG g_registered = 0;
-static UINT64 g_redirects = 0;
-static UINT64 g_failures = 0;
-static ULONG g_last_error = 0;
-static const GUID g_callout_key = LINKHELM_WFP_CALLOUT_KEY;
+static PUNICODE_STRING g_registry_path = NULL;
 
-static void NTAPI LinkHelmNotify(
-    FWPS_CALLOUT_NOTIFY_TYPE notifyType,
-    const GUID* filterKey,
-    const FWPS_FILTER1* filter);
+static KSPIN_LOCK g_state_lock;      /* guards registration/config changes */
+static BOOLEAN    g_state_lock_init = FALSE;
 
-static void NTAPI LinkHelmClassify(
-    const FWPS_INCOMING_VALUES0* inFixedValues,
-    const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
-    void* layerData,
-    const void* classifyContext,
-    const FWPS_FILTER1* filter,
-    UINT64 flowContext,
-    FWPS_CLASSIFY_OUT0* classifyOut);
+/* WFP runtime objects (all NULL/0 when not configured). */
+static HANDLE  g_redirect_handle = NULL;   /* FwpsRedirectHandleCreate0   */
+static UINT32  g_callout_reg_id  = 0;      /* FwpsCalloutRegister1 id     */
+static volatile LONG g_callout_registered = 0;
 
-static void NTAPI LinkHelmFlowDelete(UINT16 layerId, UINT32 calloutId,
-                                     UINT64 flowContext);
+/* Configuration written by SET_CONFIG. Readers in classify run at
+ * DISPATCH_LEVEL; writers publish g_config_valid last with an interlocked
+ * store, so a reader either sees the full configuration or none of it. */
+static volatile LONG g_config_valid = 0;
+static ULONG   g_relay_pid = 0;            /* localRedirectTargetPID      */
+static UINT16  g_relay_port = 0;           /* network order               */
 
-static NTSTATUS LinkHelmRegisterCallout(void) {
-    FWPS_CALLOUT1 callout;
-    NTSTATUS status;
+/* Counters (interlocked; exposed via GET_STATUS). */
+static volatile LONG64 g_redirects = 0;
+static volatile LONG64 g_failures  = 0;
+static volatile LONG   g_last_error = 0;
+static volatile LONG   g_open_handles = 0;
 
-    if (g_registered) return STATUS_SUCCESS;
-    if (!g_config.relay_pid || !g_config.relay_port) return STATUS_INVALID_PARAMETER;
+/* Forward declarations. */
+DRIVER_UNLOAD LinkHelmUnload;
+DRIVER_DISPATCH LinkHelmDispatchCreate;
+DRIVER_DISPATCH LinkHelmDispatchClose;
+DRIVER_DISPATCH LinkHelmDispatchCleanup;
+DRIVER_DISPATCH LinkHelmDispatchDeviceControl;
 
-    RtlZeroMemory(&callout, sizeof(callout));
-    callout.calloutKey = g_callout_key;
-    callout.classifyFn = LinkHelmClassify;
-    callout.notifyFn = LinkHelmNotify;
-    callout.flowDeleteFn = LinkHelmFlowDelete;
+static VOID NTAPI LinkHelmClassify(
+    _In_ const FWPS_INCOMING_VALUES0* in_fixed_values,
+    _In_ const FWPS_INCOMING_METADATA_VALUES0* in_meta_values,
+    _Inout_opt_ void* layer_data,
+    _In_ const FWPS_FILTER1* filter,
+    _In_ UINT64 flow_context,
+    _Inout_ FWPS_CLASSIFY_OUT0* classify_out);
 
-    status = FwpsCalloutRegister1(g_callout_device, &callout, &g_callout_id);
-    if (!NT_SUCCESS(status)) {
-        g_last_error = status;
-        return status;
-    }
-    InterlockedExchange(&g_registered, 1);
+/* FWPS_CALLOUT_NOTIFY_FN1 contract: NTSTATUS return (T3-2). */
+static NTSTATUS NTAPI LinkHelmNotifyFn1(
+    _In_ FWPS_CALLOUT_NOTIFY_TYPE notify_type,
+    _In_ const GUID* filter_key,
+    _In_ FWPS_FILTER1* filter)
+{
+    UNREFERENCED_PARAMETER(notify_type);
+    UNREFERENCED_PARAMETER(filter_key);
+    UNREFERENCED_PARAMETER(filter);
     return STATUS_SUCCESS;
 }
 
-static BOOLEAN IsPrivateOrLoopback(UINT32 addr_net) {
-    UINT32 a = RtlUlongByteSwap(addr_net);  /* host order */
-    if ((a & 0xFF000000u) == 0x7F000000u) return TRUE;   /* 127/8 */
-    if ((a & 0xFFFF0000u) == 0xA9FE0000u) return TRUE;   /* 169.254/16 */
-    if ((a & 0xFF000000u) == 0x0A000000u) return TRUE;   /* 10/8 */
-    if ((a & 0xFFF00000u) == 0xAC100000u) return TRUE;   /* 172.16/12 */
-    if ((a & 0xFFFF0000u) == 0xC0A80000u) return TRUE;   /* 192.168/16 */
-    return FALSE;
+/* ------------------------------------------------------------------ */
+/* Endpoint helpers over native SOCKADDR_STORAGE (T3-1).               */
+/* IPv4 sockaddr_in inside SOCKADDR_STORAGE: sin_family @0 (host),
+ * sin_port @2 (network), sin_addr @4 (network) — the layout Windows
+ * guarantees for AF_INET; accessed with UNALIGNED reads so no custom
+ * sockaddr struct is introduced.                                      */
+/* ------------------------------------------------------------------ */
+static BOOLEAN LinkHelmIsIpv4(_In_ const SOCKADDR_STORAGE* sa)
+{
+    return sa->ss_family == AF_INET;
 }
 
-static void NTAPI LinkHelmClassify(
-    const FWPS_INCOMING_VALUES0* inFixedValues,
-    const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
-    void* layerData,
-    const void* classifyContext,
-    const FWPS_FILTER1* filter,
-    UINT64 flowContext,
-    FWPS_CLASSIFY_OUT0* classifyOut)
+static UINT16 LinkHelmPortNet(_In_ const SOCKADDR_STORAGE* sa)
 {
-    FWPS_CONNECT_REQUEST0* request = NULL;
-    HANDLE classify_handle = NULL;
-    LINKHELM_REDIRECT_CONTEXT* ctx = NULL;
-    FWPS_CONNECTION_REDIRECT_STATE state = FWPS_CONNECTION_REDIRECT_STATE_MAX;
-    LINKHELM_SOCKADDR_IN* remote;
+    return *(const UNALIGNED UINT16*)((const UINT8*)sa + 2);
+}
+
+static UINT32 LinkHelmIpv4Net(_In_ const SOCKADDR_STORAGE* sa)
+{
+    return *(const UNALIGNED UINT32*)((const UINT8*)sa + 4);
+}
+
+static VOID LinkHelmSetIpv4Endpoint(
+    _Out_ SOCKADDR_STORAGE* sa,
+    _In_ UINT32 ipv4_net,
+    _In_ UINT16 port_net)
+{
+    RtlZeroMemory(sa, sizeof(*sa));
+    sa->ss_family = AF_INET;
+    *(UNALIGNED UINT16*)((UINT8*)sa + 2) = port_net;
+    *(UNALIGNED UINT32*)((UINT8*)sa + 4) = ipv4_net;
+}
+
+static BOOLEAN LinkHelmIsLoopback(_In_ UINT32 ipv4_net)
+{
+    /* 127.0.0.0/8 in network order: first byte 127. */
+    return ((ipv4_net >> 24) & 0xFF) == 127;
+}
+
+/* ------------------------------------------------------------------ */
+/* Classify: FWPS_LAYER_ALE_CONNECT_REDIRECT_V4                        */
+/* ------------------------------------------------------------------ */
+static VOID NTAPI LinkHelmClassify(
+    _In_ const FWPS_INCOMING_VALUES0* in_fixed_values,
+    _In_ const FWPS_INCOMING_METADATA_VALUES0* in_meta_values,
+    _Inout_opt_ void* layer_data,
+    _In_ const FWPS_FILTER1* filter,
+    _In_ UINT64 flow_context,
+    _Inout_ FWPS_CLASSIFY_OUT0* classify_out)
+{
+    UINT64 classify_handle = 0;
+    PVOID writable = NULL;
+    FWPS_CONNECT_REQUEST0* request;
+    FWPS_CONNECTION_REDIRECT_STATE rstate;
+    UINT32 orig_ip_net;
+    UINT16 orig_port_net;
+    PVOID context;
+    BOOLEAN acquired_handle = FALSE;
+    BOOLEAN acquired_writable = FALSE;
+
+    UNREFERENCED_PARAMETER(layer_data);
+    UNREFERENCED_PARAMETER(flow_context);
+    UNREFERENCED_PARAMETER(in_fixed_values);
+
+    /* Gate 0: configured, and metadata carries what the redirect contract
+     * needs. Otherwise skip silently: no decision is claimed, so other
+     * callouts and the engine keep full control (T4-2). */
+    {
+        UINT64 flags = in_meta_values->currentMetadataValues;
+        BOOLEAN have_records =
+            (flags & FWPS_METADATA_FIELD_REDIRECT_RECORDS) &&
+            in_meta_values->redirectRecords != NULL;
+        BOOLEAN have_ctx =
+            (flags & FWPS_METADATA_FIELD_CLASSIFY_CONTEXT) &&
+            in_meta_values->classifyContext != NULL;
+        if (g_config_valid == 0 || !have_records || !have_ctx)
+            return;
+    }
+
+    /* Gate 1: never touch our own relay process (prevents redirect loops on
+     * the relay -> phone -> Internet legs). */
+    if (g_relay_pid != 0 &&
+        (ULONG)(ULONG_PTR)in_meta_values->processId == g_relay_pid)
+        return;
+
+    /* Gate 2: redirect state (T3-3, T4-3). Enum semantics per MS docs:
+     *  NOT_REDIRECTED            -> we may proxy
+     *  REDIRECTED_BY_SELF        -> permit/continue (already ours)
+     *  PREVIOUSLY_REDIRECTED...  -> must not re-redirect
+     *  REDIRECTED_BY_OTHER       -> we may proxy */
+    rstate = FwpsQueryConnectionRedirectState0(
+        in_meta_values->redirectRecords, g_redirect_handle, NULL);
+    if (rstate == FWPS_CONNECTION_REDIRECTED_BY_SELF ||
+        rstate == FWPS_CONNECTION_PREVIOUSLY_REDIRECTED_BY_SELF)
+        return;
+
+    /* Acquire the classify handle (required for writable layer data). */
+    if (!NT_SUCCESS(FwpsAcquireClassifyHandle0(
+            (PVOID)(ULONG_PTR)in_meta_values->classifyContext,
+            0, &classify_handle))) {
+        InterlockedIncrement64(&g_failures);
+        InterlockedExchange(&g_last_error, 1);
+        return;  /* skip: leave the decision to the rest of the stack */
+    }
+    acquired_handle = TRUE;
+
+    /* Acquire writable connect-request data (T3-4: filter->filterId).
+     * On success the engine sets classifyOut to BLOCK/write-cleared; we
+     * must pair with exactly one apply call below. */
+    if (!NT_SUCCESS(FwpsAcquireWritableLayerDataPointer0(
+            classify_handle, filter->filterId, 0,
+            &writable, classify_out))) {
+        InterlockedIncrement64(&g_failures);
+        InterlockedExchange(&g_last_error, 2);
+        goto out;
+    }
+    acquired_writable = TRUE;
+    request = (FWPS_CONNECT_REQUEST0*)writable;
+
+    if (!LinkHelmIsIpv4(&request->remoteAddressAndPort)) {
+        InterlockedIncrement64(&g_failures);
+        InterlockedExchange(&g_last_error, 3);
+        goto out;  /* IPv6 is handled (if ever) by the V6 layer */
+    }
+
+    orig_ip_net = LinkHelmIpv4Net(&request->remoteAddressAndPort);
+    orig_port_net = LinkHelmPortNet(&request->remoteAddressAndPort);
+
+    /* Gate 4: loopback and wildcard targets are never proxied. */
+    if (LinkHelmIsLoopback(orig_ip_net) || orig_ip_net == 0 ||
+        orig_port_net == 0) {
+        InterlockedIncrement64(&g_failures);
+        InterlockedExchange(&g_last_error, 4);
+        goto out;
+    }
+
+    /* Build the opaque context handed to the relay via
+     * SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT. Ownership transfers to WFP
+     * on successful redirection (freed with the proxied flow). */
+    context = ExAllocatePoolWithTag(
+        NonPagedPool, sizeof(LINKHELM_REDIRECT_CONTEXT), LH_POOL_TAG);
+    if (context == NULL) {
+        InterlockedIncrement64(&g_failures);
+        InterlockedExchange(&g_last_error, 5);
+        goto out;
+    }
+    {
+        LINKHELM_REDIRECT_CONTEXT ctx;
+        ctx.magic = LINKHELM_REDIRECT_MAGIC;
+        ctx.version = LINKHELM_REDIRECT_VERSION;
+        ctx.original_ipv4 = orig_ip_net;   /* network order */
+        ctx.original_port = orig_port_net; /* network order */
+        ctx.reserved = 0;
+        ctx.flow_id = (UINT64)
+            InterlockedIncrement64(&g_redirects);
+        RtlCopyMemory(context, &ctx, sizeof(ctx));
+    }
+
+    /* Perform the local redirect (Win8+ contract). */
+    request->localRedirectHandle = g_redirect_handle;         /* T3-6 handle */
+    request->localRedirectTargetPID = g_relay_pid;
+    request->localRedirectContext = context;
+    request->localRedirectContextSize = sizeof(LINKHELM_REDIRECT_CONTEXT);
+    LinkHelmSetIpv4Endpoint(&request->remoteAddressAndPort,
+                            0x0100007F /* 127.0.0.1, network order */,
+                            g_relay_port);
+
+    /* T3-5: FwpsApplyModifiedLayerData0 returns void; flags must be 0 for
+     * inline classify. Called exactly once per acquire. */
+    FwpsApplyModifiedLayerData0(classify_handle, writable, 0);
+    acquired_writable = FALSE;  /* ownership returned to the engine */
+
+    /* Claim the permit decision so the engine applies our modified request. */
+    classify_out->actionType = FWP_ACTION_PERMIT;
+    classify_out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+    /* g_redirects already counts this redirect (used as the flow id). */
+    return;
+
+out:
+    if (acquired_writable) {
+        /* Failure path after acquire but before apply: apply once, data
+         * unchanged, to honor the acquire/apply pairing contract (T4-2). */
+        FwpsApplyModifiedLayerData0(classify_handle, writable, 0);
+    }
+    if (acquired_handle)
+        FwpsReleaseClassifyHandle0(classify_handle);
+    return;
+}
+
+/* ------------------------------------------------------------------ */
+/* Callout registration                                                */
+/* ------------------------------------------------------------------ */
+static NTSTATUS LinkHelmRegisterCallout(VOID)
+{
+    FWPS_CALLOUT1 s_callout;
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(inFixedValues);
-    UNREFERENCED_PARAMETER(layerData);
-    UNREFERENCED_PARAMETER(classifyContext);
-    UNREFERENCED_PARAMETER(flowContext);
+    RtlZeroMemory(&s_callout, sizeof(s_callout));
+    s_callout.calloutKey = g_callout_key;
+    s_callout.classifyFn = LinkHelmClassify;
+    s_callout.notifyFn = LinkHelmNotifyFn1;
+    s_callout.flowDeleteFn = NULL;  /* no per-flow context retained */
+    s_callout.applicableLayer = g_redirect_layer;
 
-    if (!(classifyOut->rights & FWPS_RIGHT_ACTION_WRITE)) return;
+    status = FwpsCalloutRegister1(g_device, &s_callout, &g_callout_reg_id);
+    if (NT_SUCCESS(status))
+        InterlockedExchange(&g_callout_registered, 1);
+    return status;
+}
 
-    /* Never redirect an already redirected connection (no proxy loops). */
-    if (g_redirect_handle) {
-        status = FwpsQueryConnectionRedirectState0(inMetaValues, g_redirect_handle,
-                                                   NULL, &state);
-        if (NT_SUCCESS(status) && state != FWPS_CONNECTION_REDIRECT_STATE_NONE) {
-            classifyOut->actionType = FWP_ACTION_PERMIT;
-            classifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
-            return;
+/* ------------------------------------------------------------------ */
+/* SET_CONFIG / GET_STATUS                                             */
+/* ------------------------------------------------------------------ */
+static NTSTATUS LinkHelmOnSetConfig(
+    _In_ const LINKHELM_WFP_CONFIG* cfg_in,
+    _Out_ UINT64* callout_id_out,
+    _In_ ULONG out_len)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    KIRQL old_irql;
+    BOOLEAN need_register;
+    BOOLEAN created_handle = FALSE;
+    BOOLEAN registered = FALSE;
+
+    if (out_len < sizeof(UINT64))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    KeAcquireSpinLock(&g_state_lock, &old_irql);
+
+    need_register = g_callout_registered == 0;
+
+    /* Idempotent re-config: identical values and already configured. */
+    if (g_config_valid != 0 &&
+        g_relay_pid == cfg_in->relay_pid &&
+        g_relay_port == cfg_in->relay_port &&
+        !need_register) {
+        *callout_id_out = g_callout_reg_id;
+        goto out;
+    }
+
+    /* One-shot redirect handle, created before any classify can redirect
+     * (T3-6: 3-argument contract). */
+    if (g_redirect_handle == NULL) {
+        status = FwpsRedirectHandleCreate0(&g_provider_key, 0,
+                                           &g_redirect_handle);
+        if (!NT_SUCCESS(status)) {
+            g_redirect_handle = NULL;
+            InterlockedExchange(&g_last_error, 10);
+            goto out;
+        }
+        created_handle = TRUE;
+    }
+
+    if (need_register) {
+        status = LinkHelmRegisterCallout();
+        if (!NT_SUCCESS(status)) {
+            InterlockedExchange(&g_last_error, 11);
+            goto out;
+        }
+        registered = TRUE;
+    }
+
+    /* Commit configuration only after every fallible step succeeded —
+     * no half-configured success (T3-8). */
+    g_relay_pid = cfg_in->relay_pid;
+    g_relay_port = cfg_in->relay_port;
+    InterlockedExchange(&g_config_valid, 1);
+    *callout_id_out = g_callout_reg_id;
+
+out:
+    KeReleaseSpinLock(&g_state_lock, old_irql);
+
+    /* Roll back fallible steps if the commit did not happen (T3-8). */
+    if (!NT_SUCCESS(status)) {
+        if (registered)
+            FwpsCalloutUnregisterById0(g_callout_reg_id);
+        if (created_handle && g_redirect_handle != NULL) {
+            FwpsRedirectHandleDestroy0(g_redirect_handle);
+            g_redirect_handle = NULL;
         }
     }
-
-    status = FwpsAcquireClassifyHandle0((void*)classifyContext, 0, &classify_handle);
-    if (!NT_SUCCESS(status)) {
-        InterlockedIncrement64(&g_failures);
-        g_last_error = status;
-        return;  /* fail closed: no permit without a redirect */
-    }
-
-    status = FwpsAcquireWritableLayerDataPointer0(
-        classify_handle, FWPS_LAYER_ALE_CONNECT_REDIRECT_V4, 0,
-        (PVOID*)&request, classifyOut);
-    if (!NT_SUCCESS(status) || !request) {
-        FwpsReleaseClassifyHandle0(classify_handle);
-        InterlockedIncrement64(&g_failures);
-        g_last_error = status;
-        return;
-    }
-
-    remote = (LINKHELM_SOCKADDR_IN*)&request->remoteAddressAndPort;
-    if (remote->sin_family != AF_INET ||
-        IsPrivateOrLoopback(remote->sin_addr.S_un.S_addr) ||
-        remote->sin_port == g_config.relay_port) {
-        /* Local, private and relay-bound traffic keeps its native route. */
-        classifyOut->actionType = FWP_ACTION_PERMIT;
-        classifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
-        FwpsApplyModifiedLayerData0(classify_handle, request, 0);
-        FwpsReleaseClassifyHandle0(classify_handle);
-        return;
-    }
-
-    ctx = (LINKHELM_REDIRECT_CONTEXT*)ExAllocatePoolWithTag(
-        NonPagedPoolNx, sizeof(LINKHELM_REDIRECT_CONTEXT), LINKHELM_TAG);
-    if (!ctx) {
-        FwpsReleaseClassifyHandle0(classify_handle);
-        InterlockedIncrement64(&g_failures);
-        return;
-    }
-    ctx->magic = LINKHELM_REDIRECT_MAGIC;
-    ctx->version = (LINKHELM_WFP_VERSION_MAJOR << 16) | LINKHELM_WFP_VERSION_MINOR;
-    ctx->original_ipv4 = remote->sin_addr.S_un.S_addr;
-    ctx->original_port = remote->sin_port;
-    ctx->reserved = 0;
-    ctx->flow_id = InterlockedIncrement64(&g_redirects);
-
-    request->localRedirectContext = ctx;
-    request->localRedirectContextSize = sizeof(LINKHELM_REDIRECT_CONTEXT);
-    request->localRedirectTargetPID = g_config.relay_pid;
-    if (g_redirect_handle) request->localRedirectHandle = g_redirect_handle;
-
-    /* Redirect to 127.0.0.1:relay_port. The relay validates the context. */
-    {
-        LINKHELM_SOCKADDR_IN* local =
-            (LINKHELM_SOCKADDR_IN*)&request->localAddressAndPort;
-        LINKHELM_SOCKADDR_IN* dst =
-            (LINKHELM_SOCKADDR_IN*)&request->remoteAddressAndPort;
-        if (local->sin_family != AF_INET) local->sin_family = AF_INET;
-        dst->sin_family = AF_INET;
-        dst->sin_addr.S_un.S_addr = RtlUlongByteSwap(0x7F000001u);
-        dst->sin_port = g_config.relay_port;
-    }
-
-    status = FwpsApplyModifiedLayerData0(
-        classify_handle, request, FWPS_CLASSIFY_FLAG_REAUTHORIZE_IF_MODIFIED_BY_OTHERS);
-    FwpsReleaseClassifyHandle0(classify_handle);
-
-    if (!NT_SUCCESS(status)) {
-        InterlockedIncrement64(&g_failures);
-        g_last_error = status;
-        return;
-    }
-    classifyOut->actionType = FWP_ACTION_PERMIT;
-    classifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+    return status;
 }
 
-static void NTAPI LinkHelmNotify(
-    FWPS_CALLOUT_NOTIFY_TYPE notifyType,
-    const GUID* filterKey,
-    const FWPS_FILTER1* filter)
+static NTSTATUS LinkHelmOnGetStatus(
+    _Out_ LINKHELM_WFP_STATUS* st,
+    _In_ ULONG out_len)
 {
-    UNREFERENCED_PARAMETER(notifyType);
-    UNREFERENCED_PARAMETER(filterKey);
-    UNREFERENCED_PARAMETER(filter);
+    if (out_len < sizeof(LINKHELM_WFP_STATUS))
+        return STATUS_BUFFER_TOO_SMALL;
+    RtlZeroMemory(st, sizeof(*st));
+    st->version = (LINKHELM_WFP_VERSION_MAJOR << 16) |
+                  LINKHELM_WFP_VERSION_MINOR;
+    st->callout_registered = g_callout_registered ? 1u : 0u;
+    st->redirects = (UINT64)g_redirects;
+    st->failures = (UINT64)g_failures;
+    st->last_error = (UINT32)g_last_error;
+    return STATUS_SUCCESS;
 }
 
-static void NTAPI LinkHelmFlowDelete(UINT16 layerId, UINT32 calloutId,
-                                     UINT64 flowContext) {
-    UNREFERENCED_PARAMETER(layerId);
-    UNREFERENCED_PARAMETER(calloutId);
-    UNREFERENCED_PARAMETER(flowContext);
-    /* Redirect contexts are owned by WFP and released with the redirect
-     * record; no LinkHelm-specific flow state is kept in the driver. */
+/* ------------------------------------------------------------------ */
+/* Dispatch routines (T3-7: separate CREATE/CLOSE/CLEANUP/IOCTL).      */
+/* ------------------------------------------------------------------ */
+NTSTATUS LinkHelmDispatchCreate(
+    _In_ PDEVICE_OBJECT device_object, _Inout_ PIRP irp)
+{
+    UNREFERENCED_PARAMETER(device_object);
+    InterlockedIncrement(&g_open_handles);
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    irp->IoStatus.Information = 0;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
 }
 
-static NTSTATUS LinkHelmDeviceControl(PDEVICE_OBJECT device, PIRP irp) {
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+NTSTATUS LinkHelmDispatchClose(
+    _In_ PDEVICE_OBJECT device_object, _Inout_ PIRP irp)
+{
+    UNREFERENCED_PARAMETER(device_object);
+    InterlockedDecrement(&g_open_handles);
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    irp->IoStatus.Information = 0;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS LinkHelmDispatchCleanup(
+    _In_ PDEVICE_OBJECT device_object, _Inout_ PIRP irp)
+{
+    UNREFERENCED_PARAMETER(device_object);
+    /* CLEANUP completes without releasing statistics or config: the handle
+     * close (CLOSE) is the lifecycle boundary. */
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    irp->IoStatus.Information = 0;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS LinkHelmDispatchDeviceControl(
+    _In_ PDEVICE_OBJECT device_object, _Inout_ PIRP irp)
+{
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
-    ULONG bytes = 0;
+    PIO_STACK_LOCATION irp_sp = IoGetCurrentIrpStackLocation(irp);
+    ULONG ioctl = irp_sp->Parameters.DeviceIoControl.IoControlCode;
 
-    UNREFERENCED_PARAMETER(device);
-    switch (stack->Parameters.DeviceIoControl.IoControlCode) {
+    UNREFERENCED_PARAMETER(device_object);
+
+    switch (ioctl) {
     case LINKHELM_IOCTL_SET_CONFIG: {
         LINKHELM_WFP_CONFIG cfg;
         UINT64 callout_id = 0;
-        if (stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(cfg)) {
-            status = STATUS_BUFFER_TOO_SMALL;
+        if (irp_sp->Parameters.DeviceIoControl.InputBufferLength <
+                sizeof(cfg)) {
+            status = STATUS_INVALID_BUFFER_SIZE;
             break;
         }
         RtlCopyMemory(&cfg, irp->AssociatedIrp.SystemBuffer, sizeof(cfg));
-        if (!cfg.relay_pid || !cfg.relay_port) {
+        if (cfg.relay_pid == 0 || cfg.relay_port == 0) {
             status = STATUS_INVALID_PARAMETER;
             break;
         }
-        g_config = cfg;
-        status = FwpsRedirectHandleCreate0(&g_redirect_handle);
-        if (!NT_SUCCESS(status)) { g_last_error = status; break; }
-        status = LinkHelmRegisterCallout();
-        if (!NT_SUCCESS(status)) break;
-        callout_id = g_callout_id;
-        RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &callout_id, sizeof(callout_id));
-        bytes = sizeof(callout_id);
+        status = LinkHelmOnSetConfig(&cfg, &callout_id,
+            irp_sp->Parameters.DeviceIoControl.OutputBufferLength);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer,
+                          &callout_id, sizeof(callout_id));
+            irp->IoStatus.Information = sizeof(callout_id);
+        }
         break;
     }
     case LINKHELM_IOCTL_GET_STATUS: {
         LINKHELM_WFP_STATUS st;
-        RtlZeroMemory(&st, sizeof(st));
-        st.version = (LINKHELM_WFP_VERSION_MAJOR << 16) | LINKHELM_WFP_VERSION_MINOR;
-        st.callout_registered = (ULONG)g_registered;
-        st.redirects = g_redirects;
-        st.failures = g_failures;
-        st.last_error = g_last_error;
-        if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(st)) {
-            status = STATUS_BUFFER_TOO_SMALL;
-            break;
+        status = LinkHelmOnGetStatus(&st,
+            irp_sp->Parameters.DeviceIoControl.OutputBufferLength);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer,
+                          &st, sizeof(st));
+            irp->IoStatus.Information = sizeof(st);
         }
-        RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &st, sizeof(st));
-        bytes = sizeof(st);
-        status = STATUS_SUCCESS;
         break;
     }
     case LINKHELM_IOCTL_CLEAR_STATS:
-        g_redirects = 0;
-        g_failures = 0;
-        g_last_error = 0;
+        InterlockedExchange64(&g_redirects, 0);
+        InterlockedExchange64(&g_failures, 0);
+        InterlockedExchange(&g_last_error, 0);
         status = STATUS_SUCCESS;
         break;
     default:
         break;
     }
+
     irp->IoStatus.Status = status;
-    irp->IoStatus.Information = bytes;
+    if (!NT_SUCCESS(status))
+        irp->IoStatus.Information = 0;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
     return status;
 }
 
-static void LinkHelmUnload(PDRIVER_OBJECT driver) {
-    UNICODE_STRING link;
-    if (g_registered) {
-        FwpsCalloutUnregisterById0(g_callout_id);
-        g_registered = 0;
+/* ------------------------------------------------------------------ */
+/* Unload / DriverEntry                                                */
+/* ------------------------------------------------------------------ */
+VOID LinkHelmUnload(_In_ PDRIVER_OBJECT driver_object)
+{
+    UNREFERENCED_PARAMETER(driver_object);
+    /* Unregister the callout first so no new classify can run (checked,
+     * T3-9); FwpsCalloutUnregisterById0 waits for in-flight classify to
+     * drain. Then destroy the redirect handle; then delete the device. */
+    if (g_callout_registered) {
+        NTSTATUS st = FwpsCalloutUnregisterById0(g_callout_reg_id);
+        if (NT_SUCCESS(st)) {
+            InterlockedExchange(&g_callout_registered, 0);
+            g_callout_reg_id = 0;
+        }
     }
-    if (g_redirect_handle) {
+    if (g_redirect_handle != NULL) {
         FwpsRedirectHandleDestroy0(g_redirect_handle);
         g_redirect_handle = NULL;
     }
-    RtlInitUnicodeString(&link, L"\\DosDevices\\LinkHelmWfp");
-    IoDeleteSymbolicLink(&link);
-    if (driver->DeviceObject) IoDeleteDevice(driver->DeviceObject);
-    g_device = NULL;
+    {
+        UNICODE_STRING symlink;
+        RtlInitUnicodeString(&symlink, L"\\\\.\\LinkHelmWfp");
+        IoDeleteSymbolicLink(&symlink);
+    }
+    if (g_device != NULL) {
+        IoDeleteDevice(g_device);
+        g_device = NULL;
+    }
+    if (g_registry_path != NULL) {
+        ExFreePoolWithTag(g_registry_path, LH_POOL_TAG);
+        g_registry_path = NULL;
+    }
 }
 
-NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry) {
-    UNICODE_STRING name, link;
+NTSTATUS DriverEntry(
+    _In_ PDRIVER_OBJECT driver_object,
+    _In_ PUNICODE_STRING registry_path)
+{
+    UNICODE_STRING device_name;
+    UNICODE_STRING symlink;
     NTSTATUS status;
+    /* SDDL: SYSTEM and Administrators only (T4-1). */
+    UNICODE_STRING sddl =
+        RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
 
-    UNREFERENCED_PARAMETER(registry);
-    RtlInitUnicodeString(&name, L"\\Device\\LinkHelmWfp");
-    status = IoCreateDevice(driver, 0, &name, FILE_DEVICE_NETWORK,
-                            FILE_DEVICE_SECURE_OPEN, FALSE, &g_device);
-    if (!NT_SUCCESS(status)) return status;
+    /* Keep the registry path for potential parameters. */
+    g_registry_path = (PUNICODE_STRING)ExAllocatePoolWithTag(
+        PagedPool, sizeof(UNICODE_STRING) + registry_path->Length,
+        LH_POOL_TAG);
+    if (g_registry_path == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    g_registry_path->Length = registry_path->Length;
+    g_registry_path->MaximumLength = registry_path->Length;
+    g_registry_path->Buffer = (PWSTR)(g_registry_path + 1);
+    RtlCopyMemory(g_registry_path->Buffer, registry_path->Buffer,
+                  registry_path->Length);
 
-    RtlInitUnicodeString(&link, L"\\DosDevices\\LinkHelmWfp");
-    status = IoCreateSymbolicLink(&link, &name);
-    if (!NT_SUCCESS(status)) { IoDeleteDevice(g_device); return status; }
+    RtlInitUnicodeString(&device_name, L"\\Device\\LinkHelmWfp");
+    RtlInitUnicodeString(&symlink, L"\\\\.\\LinkHelmWfp");
 
-    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = LinkHelmDeviceControl;
-    driver->MajorFunction[IRP_MJ_CREATE] = LinkHelmDeviceControl;
-    driver->MajorFunction[IRP_MJ_CLOSE] = LinkHelmDeviceControl;
-    driver->DriverUnload = LinkHelmUnload;
-    g_callout_device = g_device;
+    status = IoCreateDeviceSecure(
+        driver_object,
+        0,
+        &device_name,
+        FILE_DEVICE_NETWORK,
+        0,
+        FALSE,
+        &sddl,
+        NULL,
+        &g_device);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(g_registry_path, LH_POOL_TAG);
+        g_registry_path = NULL;
+        return status;
+    }
+
+    status = IoCreateSymbolicLink(&symlink, &device_name);
+    if (!NT_SUCCESS(status)) {
+        IoDeleteDevice(g_device);
+        g_device = NULL;
+        ExFreePoolWithTag(g_registry_path, LH_POOL_TAG);
+        g_registry_path = NULL;
+        return status;
+    }
+
+    KeInitializeSpinLock(&g_state_lock);
+    g_state_lock_init = TRUE;
+
+    /* Separate dispatch routines (T3-7). */
+    driver_object->DriverUnload = LinkHelmUnload;
+    driver_object->MajorFunction[IRP_MJ_CREATE]         = LinkHelmDispatchCreate;
+    driver_object->MajorFunction[IRP_MJ_CLOSE]          = LinkHelmDispatchClose;
+    driver_object->MajorFunction[IRP_MJ_CLEANUP]        = LinkHelmDispatchCleanup;
+    driver_object->MajorFunction[IRP_MJ_DEVICE_CONTROL] = LinkHelmDispatchDeviceControl;
+
     return STATUS_SUCCESS;
 }

@@ -39,20 +39,26 @@ extern "C" {
 #define LINKHELM_WFP_DRIVER_SERVICE_NAME "LinkHelmWfp"
 #define LINKHELM_WFP_DEVICE_PATH "\\\\.\\LinkHelmWfp"
 #define LINKHELM_WFP_VERSION_MAJOR 1
-#define LINKHELM_WFP_VERSION_MINOR 0
+#define LINKHELM_WFP_VERSION_MINOR 1  // beta0.1.0: WDK-contract revision
 
 // Redirect context stored by the callout in
 // FWPS_CONNECT_REQUEST0.localRedirectContext and retrieved by the relay with
 // SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT (0x980000dd).
-// All multi-byte fields are NETWORK byte order to match the socket API.
-#define LINKHELM_REDIRECT_MAGIC 0x4C485746u  // "LHWF"
+//
+// Byte-order contract (audit table 5 correction):
+//   * magic / version / flow_id / reserved are LOCAL-endian ABI fields —
+//     they are never interpreted as network data.
+//   * original_ipv4 and original_port are NETWORK byte order, matching the
+//     sockaddr API on both sides.
+#define LINKHELM_REDIRECT_MAGIC 0x4C485746u  // "LHWF" (local ABI marker)
+#define LINKHELM_REDIRECT_VERSION 1u
 typedef struct LINKHELM_REDIRECT_CONTEXT_ {
-    uint32_t magic;
-    uint32_t version;
+    uint32_t magic;            // local ABI: LINKHELM_REDIRECT_MAGIC
+    uint32_t version;          // local ABI: LINKHELM_REDIRECT_VERSION
     uint32_t original_ipv4;    // network order
     uint16_t original_port;    // network order
-    uint16_t reserved;
-    uint64_t flow_id;
+    uint16_t reserved;         // must be 0 (validated by the relay)
+    uint64_t flow_id;          // local ABI: driver-side monotonic counter
 } LINKHELM_REDIRECT_CONTEXT;
 
 // Configuration sent to the driver before WFP objects are created.
@@ -70,12 +76,26 @@ typedef struct LINKHELM_WFP_STATUS_ {
     uint32_t last_error;
 } LINKHELM_WFP_STATUS;
 
-// CTL_CODE(FILE_DEVICE_NETWORK, 0x800|0x801|0x802, METHOD_BUFFERED,
-// FILE_ANY_ACCESS). FILE_DEVICE_NETWORK = 0x12 => 0x00122000 base.
+// CTL_CODE(FILE_DEVICE_NETWORK, 0x800..0x802, METHOD_BUFFERED, FILE_ANY_ACCESS).
+// FILE_DEVICE_NETWORK = 0x12 => 0x00122000 base. The device object carries a
+// restrictive SDDL (SYSTEM + Administrators only), so FILE_ANY_ACCESS here is
+// not a privilege hole; the device ACL is the security boundary (audit 05/08).
 #define LINKHELM_IOCTL_SET_CONFIG  0x00122000u
 #define LINKHELM_IOCTL_GET_STATUS  0x00122004u
 #define LINKHELM_IOCTL_CLEAR_STATS 0x00122008u
 
 #ifdef __cplusplus
 }
+#endif
+
+// Layout guards: the driver and the relay must agree on the exact binary
+// contract. These compile in user-mode C++ builds; the driver includes the
+// C-compatible portion above and enforces the same sizes via typedef tricks.
+#if defined(__cplusplus) && !defined(LINKHELM_WFP_KERNEL_BUILD)
+static_assert(sizeof(LINKHELM_REDIRECT_CONTEXT) == 24,
+              "LINKHELM_REDIRECT_CONTEXT layout must match driver.c");
+static_assert(sizeof(LINKHELM_WFP_CONFIG) == 8,
+              "LINKHELM_WFP_CONFIG layout must match driver.c");
+static_assert(sizeof(LINKHELM_WFP_STATUS) == 32,
+              "LINKHELM_WFP_STATUS layout must match driver.c");
 #endif

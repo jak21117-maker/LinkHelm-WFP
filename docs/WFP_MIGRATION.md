@@ -1,4 +1,4 @@
-# WFP migration design (v0.6.0-wfp1)
+# WFP migration design (beta0.1.0)
 
 ## Decision
 

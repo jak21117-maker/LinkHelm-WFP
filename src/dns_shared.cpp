@@ -140,6 +140,8 @@ MatchResult MatchReply(const uint8_t* r, size_t rn,
         qoff += 4;
     }
     out.rcode = rf & 0x0F;
+    out.truncated = (rf & 0x0200) != 0;          // TC flag
+    out.answer_count = static_cast<int>(ReadU16(r + 6));  // ANCOUNT
     out.verdict = out.rcode == 0 ? Verdict::Ok : Verdict::Refused;
     return out;
 }

@@ -29,7 +29,7 @@
 #include "exp_engine.h"
 
 // One version constant for the window title and the About dialog.
-#define LH_VERSION_W L"v0.6.0-wfp1"
+#define LH_VERSION_W L"beta0.1.0"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -145,9 +145,17 @@ static FILE* g_log_file = nullptr;   // beta1.0.98: accel\linkhelm.log
 static void LogToFileLocked(const std::wstring& line) {
     if (!g_log_file) {
         if (g_app.workdir.empty()) return;
-        std::wstring p = g_app.workdir + L"\\linkhelm.log";
+        std::wstring p = g_app.workdir + L"\\linkhelm-wfp.log";
         g_log_file = _wfopen(p.c_str(), L"wb");
         if (!g_log_file) return;
+        // Audit 08: every log starts with an unambiguous build identity so
+        // support never mistakes a WFP log for an old exp/WinDivert log.
+        std::wstring hdr =
+            L"# LinkHelm-WFP " LH_VERSION_W L" build-id=wfp-beta0.1.0 pid=" +
+            std::to_wstring(GetCurrentProcessId());
+        std::string hu = Utf8(hdr);
+        fwrite(hu.data(), 1, hu.size(), g_log_file);
+        fputc('\n', g_log_file);
     }
     std::string u = Utf8(line);
     fwrite(u.data(), 1, u.size(), g_log_file);
@@ -201,12 +209,19 @@ static std::wstring LocalizeStatus(const std::wstring& m) {
     if (!g_lang_zh) return m;
     struct Pair { const wchar_t* en; const wchar_t* zh; };
     static const Pair kMap[] = {
-        {L"Starting LinkHelm WFP driver...",          L"启动 LinkHelm WFP 驱动…"},
-        {L"Checking phone SOCKS5 auth...",          L"检测手机 SOCKS5 认证…"},
-        {L"Verifying phone egress (G0)...",         L"验证手机出口连通（G0）…"},
-        {L"Installing WFP redirect filter...",       L"安装 WFP 重定向过滤器…"},
-        {L"connected (TCP WFP takeover; DNS/UDP unverified)",
-                                                    L"已连接（TCP 已由 WFP 接管 · DNS/UDP 未验证）"},
+        {L"STARTING",                               L"启动中…"},
+        {L"checking phone SOCKS5 auth (S1)...",     L"S1：检测手机 SOCKS5 认证…"},
+        {L"PHONE_OK",                               L"手机链路 OK"},
+        {L"starting LinkHelm WFP driver (S5)...",   L"S5：启动 LinkHelm WFP 驱动…"},
+        {L"DRIVER_READY",                           L"驱动就绪"},
+        {L"installing WFP redirect filter (S6)...", L"S6：安装 WFP 重定向过滤器…"},
+        {L"FILTER_READY",                           L"WFP 过滤器就绪"},
+        {L"READY (TCP armed; awaiting first redirected session)",
+            L"就绪（TCP 已布防 · 等待首个重定向会话验证）"},
+        {L"TCP_VERIFIED (first redirected session completed)",
+            L"TCP 已验证（首个重定向会话成功）"},
+        {L"DNS_VERIFIED (loopback forwarder delivered a real reply)",
+            L"DNS 已验证（本机回环转发器返回真实应答）"},
         {L"disconnecting...",                       L"断开中…"},
         {L"not connected",                          L"未连接"},
         {L"starting",                               L"启动中"},
@@ -1100,7 +1115,8 @@ static void ConnectWithRetry(linkhelm::ExpConfig cfg) {
         }
         if (ok) {
             g_app.connect_fail_streak.store(0);
-            Log(L"[wfp] connected (WFP TCP redirect + SOCKS5; DNS/UDP unverified)");
+            Log(L"[wfp] connected (WFP TCP redirect armed; first session will "
+                L"flip TCP_VERIFIED; DNS forwarder is a loopback service)");
             UiText(g_app.conn_status,
                    TR(L"Status: connected", L"状态：已连接"));
             UiEnable(g_app.conn_btn, FALSE);
@@ -1108,8 +1124,21 @@ static void ConnectWithRetry(linkhelm::ExpConfig cfg) {
             break;
         }
         g_app.connect_fail_streak.store(streak);
-        Log(L"[exp] connect failed: " + err);
+        Log(L"[wfp] connect failed: " + err);
         StopEngineSafe();
+        // Audit 03/08: permanent conditions (missing driver, signature,
+        // access denied, invalid config) must NOT burn 10 retries.
+        if (err.rfind(L"PERMANENT:", 0) == 0) {
+            Log(L"[reconnect] permanent failure - no retry. Follow the "
+                L"action in the error above.");
+            UiEnable(g_app.conn_btn, TRUE);
+            UiEnable(g_app.disc_btn, FALSE);
+            UiText(g_app.conn_status,
+                   TR(L"Status: not connected (permanent failure, see log)",
+                      L"状态：未连接（永久性失败，见日志）"));
+            g_app.conn_busy.store(false);
+            break;
+        }
         if (streak >= 10) {
             Log(L"[reconnect] 10 consecutive failures - auto disconnect, no more retries");
             UiEnable(g_app.conn_btn, TRUE);
@@ -1546,9 +1575,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 case (int)Ctl::UdpBtn: {
-                    // One shared DNS control entry. The datagram is captured
-                    // by the engine and answered through the SOCKS5 TCP relay
-                    // when connected — this proves DNS forwarding, not raw UDP.
+                    // Audit 7.2 (beta0.1.0): this is a NATIVE UDP DNS probe
+                    // sent directly from this PC. It proves whether native
+                    // DNS is usable and does NOT test transparent UDP or
+                    // WFP takeover of anything.
                     static std::atomic<bool> udp_probe_running{false};
                     if (udp_probe_running.exchange(true)) {
                         Log(L"[dns] a check is already running, please wait");
@@ -1571,13 +1601,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             GetTickCount() ^ (GetCurrentProcessId() << 8));
                         const auto o = linkhelm::dns::ProbeUdp(pool, id ? id : 1, 15000);
                         if (o.ok) {
-                            Log(L"[dns] DNS forwarding OK - " + Utf16(o.server) +
+                            Log(L"[dns] NATIVE UDP DNS OK - " + Utf16(o.server) +
                                 L" replied in " + std::to_wstring(o.latency_ms) +
-                                L"ms (via SOCKS5 TCP relay when connected; not a raw UDP test)");
+                                L"ms (direct from this PC; does NOT test "
+                                L"transparent forwarding or WFP takeover)");
                         } else {
-                            Log(L"[dns] check failed: " + Utf16(o.reason) +
+                            Log(L"[dns] native UDP DNS check failed: " +
+                                Utf16(o.reason) +
                                 (o.server.empty() ? L"" : L" via " + Utf16(o.server)) +
-                                L" (not connected or no DNS forwarding path)");
+                                L" (native DNS may be unreachable on this "
+                                L"network; the engine's loopback DNS forwarder "
+                                L"is unaffected by this result)");
                         }
                     }).detach();
                     return 0;
@@ -1681,22 +1715,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                               L"将授权的 IPv4 TCP 连接转到本机中继，再经手机 SOCKS5 出口"
                               L"（RFC 1929 认证）。不创建虚拟网卡，不修改系统 DNS、路由或代理。\n\n"
                               L"【本期能力】\n"
-                              L"· TCP：由 WFP 连接级重定向接管，支持真实 HTTPS 与双向流。\n"
-                              L"· DNS：未验证（透明 DNS 不宣称已接管）。\n"
+                              L"· TCP：WFP 连接级重定向；首个重定向会话成功后\n"
+                              L"  状态显示 TCP_VERIFIED。\n"
+                              L"· DNS：本机回环转发服务（127.0.0.1 端口见日志），\n"
+                              L"  经手机 UDP ASSOCIATE 转发；不改系统 DNS。\n"
                               L"· 普通 UDP/QUIC：未验证（不使用包捕获/回注）。\n\n"
                               L"【开源组件】\n"
                               L"· WFP 对象管理参考微软公开文档；未复制 simplewall(GPLv3) 代码。\n"
                               L"· DNS 协议辅助沿用冻结的 v0.6.0 基线（MIT）。\n\n"
                               L"【风险与合规】\n"
                               L"需要管理员权限与已签名的 LinkHelmWfp.sys；仅 Windows 10/11 x64；"
-                              L"仅供个人学习与合法用途，不附带任何担保。"                            : L"[Product]\n"
+                              L"仅供个人学习与合法用途，不附带任何担保。"
+                            : L"[Product]\n"
                               L"LinkHelm-WFP " LH_VERSION_W L". Authorized IPv4 TCP connects "
                               L"are redirected by WFP to a loopback relay and forwarded through "
                               L"your phone SOCKS5 host (RFC 1929). No virtual adapter; system DNS, "
                               L"routes and proxy settings are left untouched.\n\n"
                               L"[Current capability]\n"
-                              L"\u00b7 TCP: taken over at the WFP connection layer.\n"
-                              L"\u00b7 DNS: UNVERIFIED in this build.\n"
+                              L"\u00b7 TCP: WFP connection-level redirect; the status shows\n"
+                              L"  TCP_VERIFIED once the first redirected session succeeds.\n"
+                              L"\u00b7 DNS: loopback forwarder service (port in the log),\n"
+                              L"  relayed via the phone's UDP ASSOCIATE; system DNS untouched.\n"
                               L"\u00b7 Ordinary UDP/QUIC: UNVERIFIED (no capture/injection).\n\n"
                               L"[Open source]\n"
                               L"\u00b7 WFP objects follow public Microsoft documentation; no simplewall "
@@ -1963,8 +2002,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
             if (wcsstr(buf, L"zh")) g_lang_zh = true;
         }
     }
-    // beta0.2.3: DIFFERENT mutex name from the mainline desktop app — the
-    const wchar_t* kSingleMutex = L"Local\\LinkHelmExpSingleton";
+    // beta0.1.0: dedicated mutex AND window class namespace for the WFP
+    // edition — a running LinkHelm-exp must never block this process, and
+    // two editions must never take over the network at the same time.
+    const wchar_t* kSingleMutex = L"Local\\LinkHelmWfpSingletonBeta0_1_0";
     bool isRestart = wcsstr(GetCommandLineW(), L"--lh-restart") != nullptr;
     HANDLE single = CreateMutexW(nullptr, TRUE, kSingleMutex);
     bool already = single && GetLastError() == ERROR_ALREADY_EXISTS;
@@ -1985,6 +2026,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
             ShowWindow(prev, SW_RESTORE);
             SetForegroundWindow(prev);
         }
+        Log(L"[start] another LinkHelm-WFP beta0.1.0 instance is already "
+            L"running (mutex conflict). If LinkHelm-exp is also running, "
+            L"do not let both data planes take over the network.");
         ShowAlreadyRunningNotice(inst, g_lang_zh);
         if (single) CloseHandle(single);
         return 0;
