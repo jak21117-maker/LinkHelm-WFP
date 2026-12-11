@@ -19,6 +19,15 @@ original SOCKS5 / DNS / file-transfer user-mode engine and the Android phone hos
   (`LinkHelm-wfp_beta0.2.3-win64.zip`). They come from the r1 source line and are **not** a drop-in
   replacement for the `master` source tree. Build from one consistent tree only.
 
+## How WFP is used here (brief)
+
+[WFP (Windows Filtering Platform)](https://learn.microsoft.com/windows/win32/fwp/windows-filtering-platform-start-page) is
+Microsoft's built-in kernel packet-filtering framework, not a third-party component. This project registers a small
+**callout driver** at WFP's ALE layers to redirect eligible IPv4 connections and DNS to a local user-mode relay,
+which then carries them over the existing SOCKS5 link to the phone. No virtual adapter, route change, or system DNS
+change is involved — the app only touches WFP objects it created itself. The callout is the **only** kernel-side
+piece; SOCKS5, DNS and the UI stay in user mode.
+
 ## What beta0.2.3 does
 
 * **Explicit Connect**: opens the WFP device, verifies ABI3 and the r1 capability, authenticates SOCKS5,
