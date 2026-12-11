@@ -1,74 +1,47 @@
-# beta0.1.0 — connectivity-repair milestone
+# beta0.2.3 — ABI3 capability-gating and diagnostics milestone
 
-Baseline: frozen **LinkHelm-exp v0.6.0** full source; only WinDivert is
-retired. The wfp1 approach of deleting engine code was wrong (audit: engine
-had been cut 3217 -> 556 lines); beta0.1.0 restores the missing core and
-adapts it to WFP.
+Baseline: the r1 source line, building on LinkHelm-exp / LinkHelm-WFP. This is an **experimental
+milestone**: the WFP driver is still under active development, and its stability is not yet at a level
+we would call production-ready. Please run the WFP mode inside an isolated virtual machine or on a
+secondary system. See the repository README and SECURITY.md for the full risk notice.
 
-Source: LinkHelm_WFP_v0.6.0-wfp1_connectivity_audit.docx
-(https://github.com/jak21117-maker/LinkHelm-WFP tree `beta0.1.0`).
+Artifact: `LinkHelm-wfp_beta0.2.3-win64.zip` (SHA-256 manifest included).
 
-## What changed versus wfp1
+## Highlights in this release
 
-### driver.c (kernel, rewritten — audit tables 3/4)
-All 9 WDK-contract defects fixed: native SOCKADDR_STORAGE accessors (no
-custom sockaddr), FWPS_CALLOUT_NOTIFY_FN1 NTSTATUS signature,
-FwpsQueryConnectionRedirectState0 real 3-arg enum contract,
-FwpsAcquireWritableLayerDataPointer0 with filter->filterId,
-FwpsApplyModifiedLayerData0 void contract, FwpsRedirectHandleCreate0 3-arg
-form, separate CREATE/CLOSE/CLEANUP dispatch, SET_CONFIG input+output
-validation with full rollback, paired apply/release on every classify exit,
-IoCreateDeviceSecure SDDL (SYSTEM/Administrators), redirect-state loop
-guard, unload with checked unregister.
+* **ABI3 service/device startup repair** — the app now opens the global device and starts an
+  already-installed, signed, demand-start driver service when the device is not yet present.
+* **r1 capability gating** — an explicit capability check deliberately rejects older SYS builds,
+  so an EXE/SYS mismatch fails closed instead of silently misbehaving.
+* **Bounded injection lifecycle** — reinforcement of the capture/re-injection path with bounded,
+  scoped sessions.
+* **Explicit driver install/uninstall** — separate administrator scripts register and remove the
+  kernel service; the app itself never installs services or changes signing policy.
+* **Clearer driver-missing diagnostics** — when the local driver service is absent, the log now
+  states that the WFP mode requires a machine where the driver has been installed and that Web mode
+  remains available, instead of a generic installation hint.
+* **Silent Web probe** — the no-driver mode verifies proxy HTTPS quietly without launching a browser.
+* **Same-tree rebuild** — the Windows EXE, probe and SYS are rebuilt from one consistent source line;
+  ABI stays at 3.
+* **Local regression checks** — host-side unit and source-audit checks pass; see `TEST_RESULTS.txt`.
 
-### wfp_driver.cpp / wfp_backend.cpp (audit 03/05/09)
-Stage-classified errors (sys file missing / service missing / image mismatch
-/ signature blocked / device open / configure), shared-mode device open,
-existing-service ImagePath validation, read-only Diagnose() for wfp_probe.
-Filter is scoped to TCP at the BFE layer (IP_PROTOCOL condition); every
-cleanup return value is checked and reported.
+## Status and known limitations
 
-### exp_engine.cpp — restored and completed (audit 03/06/07/08)
-* S0..S7 staged startup with structured status events
-  (STARTING -> PHONE_OK -> DRIVER_READY -> FILTER_READY -> READY;
-  TCP_VERIFIED / DNS_VERIFIED appear only on real first-session evidence).
-* [R1] ordering: redirect records attached to the proxy socket BEFORE the
-  TCP connect (new ExpSocks5CreateDialSocket + ExpSocks5TcpConnectPrepared;
-  the v0.6.0 SOCKS5 protocol code itself is unchanged).
-* [R12] contract: redirect record/context queries follow the documented
-  insufficient-buffer protocol; query error / plain connection / invalid
-  context are separately counted; no silent direct egress.
-* Session lifecycle: workers own shared session+env; Stop() cancels and
-  JOINS everything; recv hard errors tear down both legs.
-* Per-outcome accounting: ok / cancel / upstream-target / proxy-link /
-  WFP-contract / admission-reject.
-* DNS return path: engine-internal loopback UDP forwarder (127.0.0.1:15353,
-  phone SOCKS5 UDP ASSOCIATE -> resolver pool) with dns_shared validation,
-  TC/NXDOMAIN semantics and clamped budgets. Transparent system-wide DNS
-  interception is NOT claimed; system DNS settings are never modified.
-* Health watchdog: 30 s phone probe, one PHONE_LOST_AUTO_DISCONNECT after
-  two consecutive failures (existing UI hook).
+* WFP is an **IPv4, private-link, 120-second scoped capture/re-injection lab**, not a completed ALE
+  migration or a verified full-system tunnel.
+* The driver is **test-signed** and intended for isolated lab machines only. A production build would
+  require proper signing and broader validation.
+* Driver stability is still being improved. Use a recoverable test environment and keep snapshots.
+* DNS uses an explicit loopback forwarder; system DNS settings are never changed. Ordinary UDP/QUIC
+  are not verified in this milestone.
+* Kernel objects live in a dynamic session and are scoped to this product; the app does not create a
+  virtual adapter or modify routes, system proxy, or other products' firewall rules.
 
-### app_main.cpp (audit 03/08)
-First-line build identity in `linkhelm-wfp.log`, dedicated mutex namespace
-(`LinkHelmWfpSingletonBeta0_1_0`) with explicit cross-edition conflict
-diagnostics, permanent errors (`PERMANENT:` prefix) skip the 10-retry loop,
-UDP probe button re-labelled as a NATIVE UDP DNS test.
+## Verification and next steps
 
-### Preserved unchanged (audit table 8)
-exp_socks5 protocol code (682 lines + split-dial interface), dns_shared
-(222 lines, TC/ANCOUNT completion), net_control / file_transfer / tray,
-Android phone app. Restored from v0.6.0: liveness_probe and
-fast_handshake_probe tests.
+`LinkHelmProbe.exe driver` performs a read-only ABI3 capability check. In an isolated VM where the
+test-signed driver has been installed, this check reports `PASS`. End-to-end phone/WFP forwarding and
+long-duration stability runs are tracked in `WINDOWS_ACCEPTANCE.md` and remain active work.
 
-## Status vs audit gates
-
-* Gate A (WDK build/sign/install): source repaired; building LinkHelmWfp.sys
-  still requires VS+WDK on a driver machine — see driver/linkhelmwfp/README.md.
-* Gate B/C (phone link, TCP): code paths implemented; needs the signed .sys
-  and an authorized test target for end-to-end evidence.
-* Gate D (DNS): loopback forwarder implemented and verifiable with
-  `nslookup example.com 127.0.0.1:<port>`; transparent DNS is out of scope.
-* Gate E (UDP): not implemented; explicitly UNVERIFIED.
-* Gate F (lifecycle): Stop is joining and idempotent; 30x start/stop soak
-  still to be run on a driver-capable machine.
+For build and acceptance details, see `SOURCE_CHANGES.md`, `WINDOWS_ACCEPTANCE.md`, and
+`TEST_RESULTS.txt` in the release package.
