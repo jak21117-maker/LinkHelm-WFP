@@ -1,84 +1,76 @@
 # LinkHelm-WFP
 
-Private fork of **LinkHelm-exp v0.6.0** (full baseline). The WinDivert packet-
-capture data plane has been removed and replaced with a **Windows Filtering
-Platform (WFP) connection-redirect** backend. The phone (Android) SOCKS5 host
-is kept.
+An **experimental** Windows branch derived from [LinkHelm](https://github.com/jak21117-maker/LinkHelm) and
+[LinkHelm-exp](https://github.com/jak21117-maker/LinkHelm-exp). Instead of a third-party packet-capture DLL/SYS,
+it explores a small **self-built Windows Filtering Platform (WFP) kernel callout driver**, while keeping the
+original SOCKS5 / DNS / file-transfer user-mode engine and the Android phone host.
 
-> **Honest capability statement (beta0.1.0):** TCP connections from eligible
-> applications are redirected at the WFP connect layer and relayed through the
-> phone SOCKS5 service; the UI reports TCP_VERIFIED only after the first
-> redirected session succeeds. DNS runs as an explicit **loopback forwarder
-> service** (engine-internal, 127.0.0.1, port in the log) relayed via the
-> phone's SOCKS5 UDP ASSOCIATE — system DNS settings are never modified.
-> Ordinary UDP/QUIC are **NOT verified** in this milestone.
+> **⚠ Read this before running anything.** This is a research prototype, not a finished product.
+> The kernel driver is still under active development and its stability is not guaranteed.
+> **Run the WFP mode only inside a disposable virtual machine, or on a secondary system you can afford to reset.**
+> Do not run it on your primary work machine. See [SECURITY.md](SECURITY.md) for the full risk notice.
+> The `Web (no driver)` mode does not load any kernel driver and is safe to try on a normal machine.
 
-## Data path
+## Repository vs. releases
 
+* `master` keeps the **beta0.1.0** source tree (Windows user-mode engine + WDK callout source + Android app).
+* The current **beta0.2.3** Windows binaries, ABI3 driver and test tools are published as a
+  [GitHub Release](https://github.com/jak21117-maker/LinkHelm-WFP/releases) asset
+  (`LinkHelm-wfp_beta0.2.3-win64.zip`). They come from the r1 source line and are **not** a drop-in
+  replacement for the `master` source tree. Build from one consistent tree only.
+
+## What beta0.2.3 does
+
+* **Explicit Connect**: opens the WFP device, verifies ABI3 and the r1 capability, authenticates SOCKS5,
+  verifies the upstream CONNECT, then arms a scoped IPv4 capture/re-injection lab session.
+* **Web (no driver)**: silently verifies HTTPS through the phone's HTTP proxy (port 8081); no kernel driver,
+  no browser launch, no system proxy change.
+* The driver is **test-signed** and must be **installed manually** on the machine where it will run —
+  see [Driver installation](#driver-installation-you-do-it-yourself) below and the release package README.
+* WFP remains an **IPv4, private-link, 120-second scoped capture/re-injection lab**, not a completed
+  ALE migration or a proven full-system tunnel. DNS is an explicit loopback forwarder; system DNS is
+  never modified. Ordinary UDP/QUIC are not verified in this milestone.
+
+## Driver installation (you do it yourself)
+
+The `.sys` file in the release is **only a file** until you register it as a kernel service on that
+machine. Kernel drivers are **per-machine**: installing in a VM does not install it on the host.
+
+```powershell
+# Inside the isolated VM, elevated PowerShell:
+.\scripts\Install-WfpDriver.ps1 -DriverPath .\wfp\lh_wfp_lab.sys
+.\LinkHelmProbe.exe driver        # expect [PASS] WFP ABI3 QUERY
 ```
-authorized app
-  -> Windows TCP/IP stack
-  -> WFP ALE_CONNECT_REDIRECT_V4 callout (kernel)
-  -> loopback relay on 127.0.0.1:18108 (user mode)
-  -> existing SOCKS5 client (RFC 1928/1929)
-  -> Android Host -> Internet
 
-DNS (explicit service, not transparent):
-  local app -> 127.0.0.1:15353 UDP -> SOCKS5 UDP ASSOCIATE
-            -> public resolver -> validated reply -> caller
-```
+If the service is not installed on the current machine, the app reports `error=1060` and tells you to
+use Web mode — that is expected, not a bug. Import `wfp/test021.cer` **only** into the isolated test machine.
 
 ## Repository layout
 
 ```
-src/          6 original user-mode C++ units + WFP backend/controller + DNS helpers
-driver/       independent WDK connect-redirect callout driver (source + INF + vcxproj)
-shared/       GUIDs, IOCTL codes, redirect-context ABI shared by kernel and user mode
-android/      v0.6.0 phone app, product-level adaptation only (no protocol rewrite)
-tests/        protocol / policy / read-only driver diagnostics
-docs/         migration design, verification evidence, dependency notices
-CMakeLists.txt
+src/, driver/, shared/   beta0.1.0 Windows user-mode engine + WDK callout + shared ABI
+android/                 beta0.1.0 Android phone host (Wi-Fi Direct SOCKS5)
+tests/, docs/            protocol / policy tests, migration and verification notes
 ```
 
-## Building Windows (user mode)
+## Building
 
-MinGW-w64 or MSVC, C++17. With the bundled toolchain:
+User mode: C++17, MinGW-w64 or MSVC; no WinDivert DLL/SYS and no WDK headers needed:
 
 ```bat
 cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_CXX_COMPILER=<mingw64>/bin/g++.exe
 cmake --build build --parallel
 ```
 
-Produces `LinkHelmWFP.exe`, `exp_selftest.exe`, `relay_policy_test.exe`,
-`socks5_probe.exe` and `wfp_probe.exe`. The user-mode build needs no WinDivert
-DLL/SYS and no WDK headers.
-
-## Building the kernel callout
-
-See `driver/linkhelmwfp/README.md`. Requires Visual Studio + WDK matching the
-installed Windows SDK, and a properly signed `linkhelmwfp.sys` placed next to
-`LinkHelmWFP.exe`. Test signing is for a dedicated VM only; HVCI requires WHQL.
-
-## Runtime requirements and constraints
-
-* Windows 10/11 x64, administrator rights for the kernel driver / BFE session.
-* WFP objects are created in a **dynamic session**: closing the app (or a
-  crash) removes only LinkHelm-WFP's own objects.
-* No virtual adapter, no route modifications, no system DNS/proxy changes, no
-  changes to other products' firewall rules.
-* DNS: use the loopback forwarder port (see the log) with any DNS client, or
-  keep native DNS if the current network provides working resolution.
-  Transparent system-wide DNS interception is not implemented.
-* UDP (non-DNS) and QUIC: not carried over to WFP yet.
+Kernel callout: see `driver/linkhelmwfp/README.md` (Visual Studio + matching WDK, signed `.sys`).
+For the beta0.2.3 r1 build, use the source line that ships with the Release.
 
 ## Verification
 
-Run `exp_selftest.exe` and `relay_policy_test.exe` (no admin, no network).
-`wfp_probe.exe` is read-only and reports whether the callout driver is running.
-See `docs/TEST_EVIDENCE.md` for the recorded results and the remaining gates.
+`exp_selftest.exe` and `relay_policy_test.exe` need no admin rights or network. `wfp_probe.exe` /
+`LinkHelmProbe.exe` are read-only. Release artifacts include SHA-256 checksums.
 
 ## License
 
-MIT (same as LinkHelm-exp). `simplewall` (GPLv3) was used only as a read-only
-architectural reference; none of its source is vendored or linked. See
-`THIRD_PARTY_NOTICES.md`.
+MIT — derived from LinkHelm-exp (MIT). `simplewall` (GPLv3) was used only as a read-only architectural
+reference; none of its source is vendored or linked. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
