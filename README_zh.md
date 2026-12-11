@@ -17,6 +17,13 @@
   （`LinkHelm-wfp_beta0.2.3-win64.zip`）。它们来自 r1 源码线，**不是** `master` 源码的直接替换产物。
   请只用同一套源码树构建，不要混搭。
 
+## 本项目怎么用 WFP（简述）
+
+[WFP（Windows Filtering Platform）](https://learn.microsoft.com/zh-cn/windows/win32/fwp/windows-filtering-platform-start-page)
+是微软内置的内核网络过滤框架，并非第三方组件。本项目在 WFP 的 ALE 层注册一个小型**标注驱动（callout）**，
+把符合条件的 IPv4 连接与 DNS 引导到本机用户态中继，再走既有 SOCKS5 链路送到手机端。整个过程不创建虚拟网卡、
+不改路由、不改系统 DNS——程序只操作自己创建的 WFP 对象。内核侧只有这个标注驱动，SOCKS5、DNS 与界面都在用户态。
+
 ## beta0.2.3 能做什么
 
 * **显式连接（Explicit Connect）**：打开 WFP 设备、校验 ABI3 与 r1 能力位、SOCKS5 认证、验证上游 CONNECT，
