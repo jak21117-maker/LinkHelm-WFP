@@ -1,61 +1,70 @@
 # LinkHelm-WFP
 
-基于 **LinkHelm-exp v0.6.0** 完整源码的私有分支（beta0.1.0）。仅退役
-WinDivert 抓包/回注数据面，改用 **Windows 过滤平台（WFP）连接级重定向**；
-其余核心功能按审计意见逐文件修复适配，手机端 SOCKS5 Host 保持不变。
+一个**实验性**的 Windows 分支，基于 [LinkHelm](https://github.com/jak21117-maker/LinkHelm) 与
+[LinkHelm-exp](https://github.com/jak21117-maker/LinkHelm-exp) 迭代产生。它用一个**自研的小型 Windows
+过滤平台（WFP）内核标注驱动**替代第三方抓包 DLL/SYS，同时保留原有的 SOCKS5 / DNS / 文件传输用户态引擎
+与 Android 手机端 Host。
 
-> **能力声明（beta0.1.0）**：TCP 连接由 WFP 连接级重定向接管，首个重定向
-> 会话成功后界面显示 TCP_VERIFIED。DNS 由引擎内置的**本机回环转发服务**
-> （127.0.0.1，端口见日志）经手机 SOCKS5 UDP ASSOCIATE 提供——不修改系统
-> DNS 配置。普通 UDP/QUIC **尚未验证**。
+> **⚠ 运行前请先读完这一段。** 本项目是研究原型，不是成品。内核驱动仍在开发中，稳定性尚无保证。
+> **WFP 模式请只在可随时丢弃重建的虚拟机里、或一台不重要的备用系统上实验，不要在你的主力电脑上跑。**
+> 完整风险说明见 [SECURITY.md](SECURITY.md)。`Web（无驱动）` 模式不加载任何内核驱动，普通机器上可放心试用。
 
-## 数据路径
+## 仓库与 Release 的关系
+
+* `master` 保留 **beta0.1.0** 源码树（Windows 用户态引擎 + WDK 标注驱动源码 + Android App）。
+* 当前 **beta0.2.3** 的 Windows 二进制、ABI3 驱动与测试工具以
+  [GitHub Release](https://github.com/jak21117-maker/LinkHelm-WFP/releases) 附件形式发布
+  （`LinkHelm-wfp_beta0.2.3-win64.zip`）。它们来自 r1 源码线，**不是** `master` 源码的直接替换产物。
+  请只用同一套源码树构建，不要混搭。
+
+## beta0.2.3 能做什么
+
+* **显式连接（Explicit Connect）**：打开 WFP 设备、校验 ABI3 与 r1 能力位、SOCKS5 认证、验证上游 CONNECT，
+  然后开启有限范围的 IPv4 抓包/回注实验会话。
+* **Web（无驱动）**：静默经手机 HTTP 代理（8081 端口）验证 HTTPS；不加载内核驱动、不打开浏览器、不改系统代理。
+* 驱动是**测试签名**的，必须在使用它的那台机器上**手动安装**——见下方[驱动安装](#驱动安装由你自行完成)与 Release 包内 README。
+* WFP 目前仍是一个**IPv4、私网、120 秒范围的抓包/回注实验**，不是完整的 ALE 迁移，也不是经过验证的全系统隧道。
+  DNS 走显式回环转发，从不修改系统 DNS；普通 UDP/QUIC 本里程碑未验证。
+
+## 驱动安装（由你自行完成）
+
+Release 里的 `.sys` 在注册为内核服务之前**只是一个文件**。内核驱动是**逐机器**的：在 VM 里装了，不会装到宿主机。
+
+```powershell
+# 在隔离实验 VM 内，管理员 PowerShell：
+.\scripts\Install-WfpDriver.ps1 -DriverPath .\wfp\lh_wfp_lab.sys
+.\LinkHelmProbe.exe driver        # 期望 [PASS] WFP ABI3 QUERY
+```
+
+当前机器若没有该服务，主程序会报 `error=1060` 并提示改用 Web 模式——这是预期行为，不是 bug。
+`wfp/test021.cer` 请**只**导入隔离实验机。
+
+## 目录结构
 
 ```
-授权应用 -> Windows TCP/IP -> WFP ALE_CONNECT_REDIRECT_V4 标注驱动
-        -> 本机 127.0.0.1:18108 中继 -> SOCKS5 客户端（RFC 1928/1929）
-        -> Android Host -> 互联网
-
-DNS（显式服务，非透明接管）：
-本机应用 -> 127.0.0.1:15353 UDP -> SOCKS5 UDP ASSOCIATE
-        -> 公共解析器 -> 校验应答 -> 返回调用方
-```
-
-## 目录
-
-```
-src/      原六个用户态 C++ 单元 + WFP 后端/服务控制 + DNS 协议辅助
-driver/   独立 WDK 连接重定向标注驱动（源码 + INF + 工程文件）
-shared/   内核/用户态共用 GUID、IOCTL 与重定向上下文结构
-android/  v0.6.0 手机端，仅产品级适配，协议未改写
-tests/    协议、策略、只读驱动诊断
-docs/     迁移设计、验证记录、依赖声明
+src/, driver/, shared/   beta0.1.0 Windows 用户态引擎 + WDK 标注驱动 + 共享 ABI
+android/                 beta0.1.0 Android 手机端（Wi-Fi Direct SOCKS5）
+tests/, docs/            协议 / 策略测试、迁移与验证记录
 ```
 
 ## 构建
 
-用户态：C++17，MinGW-w64 或 MSVC（命令见 `README.md`）。不依赖 WinDivert，
-也不依赖 WDK 头文件。
+用户态：C++17，MinGW-w64 或 MSVC；无需 WinDivert DLL/SYS，也无需 WDK 头文件：
 
-内核驱动：见 `driver/linkhelmwfp/README.md`，需要匹配版本的 VS + WDK，并
-将已签名的 `linkhelmwfp.sys` 放在 exe 同目录。测试签名仅限专用测试机；
-启用 HVCI 的环境要求 WHQL 签名。
+```bat
+cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_CXX_COMPILER=<mingw64>/bin/g++.exe
+cmake --build build --parallel
+```
 
-## 约束
-
-* Windows 10/11 x64，加载驱动与 BFE 会话需要管理员权限。
-* WFP 对象在动态会话中创建；程序退出（或崩溃）后只清理本产品对象。
-* 不创建虚拟网卡，不修改路由、系统 DNS 与系统代理，不动其它产品的防火墙规则。
-* DNS：使用日志中的回环转发端口（或保留原生 DNS，若当前网络可用）；
-  透明接管系统 DNS 不在本期范围。
-* 普通 UDP（非 DNS）与 QUIC：尚未迁移到 WFP，未验证。
+内核标注驱动：见 `driver/linkhelmwfp/README.md`（VS + 匹配版本 WDK，需签名 `.sys`）。
+beta0.2.3 的 r1 构建请用 Release 附带的源码线。
 
 ## 验证
 
-`exp_selftest.exe`、`relay_policy_test.exe` 无需管理员或网络；
-`wfp_probe.exe` 只读。详见 `docs/TEST_EVIDENCE.md`。
+`exp_selftest.exe` 与 `relay_policy_test.exe` 无需管理员权限或网络；`wfp_probe.exe` /
+`LinkHelmProbe.exe` 为只读诊断。Release 附件包含 SHA-256 校验和。
 
 ## 许可
 
-MIT。`simplewall`（GPLv3）仅作只读架构参考，未复制或链接其代码。
-详见 `THIRD_PARTY_NOTICES.md`。
+MIT — 衍生自 LinkHelm-exp（MIT）。`simplewall`（GPLv3）仅作只读架构参考，未复制或链接其代码。
+详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
