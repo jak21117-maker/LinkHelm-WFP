@@ -27,6 +27,7 @@ add_executable(LinkHelmWFP WIN32
     src/wfp_backend.cpp
     src/wfp_driver.cpp
     src/dns_shared.cpp
+    src/web_proxy.cpp
 )
 
 target_include_directories(LinkHelmWFP PRIVATE src shared)
@@ -39,7 +40,7 @@ target_compile_options(LinkHelmWFP PRIVATE
 # fwpuclnt.dll provides Fwpm* user-mode APIs on Windows; advapi32 drives the
 # kernel service. No WinDivert import is needed.
 target_link_libraries(LinkHelmWFP PRIVATE
-    fwpuclnt advapi32 winhttp iphlpapi shlwapi comctl32 shell32 user32 gdi32
+    fwpuclnt advapi32 winhttp wininet iphlpapi shlwapi comctl32 shell32 user32 gdi32
     ws2_32 wsock32 ole32 oleaut32 comdlg32)
 
 set_target_properties(LinkHelmWFP PROPERTIES

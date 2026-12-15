@@ -1,0 +1,55 @@
+LinkHelm-WFP beta0.2.4 运行包部署说明（2026-12-15 验收版）
+============================================================
+
+【包含文件】
+  LinkHelm-WFP.exe      用户态主程序（GUI）
+  LinkHelmWfp.sys       内核 WFP 重定向驱动（已签名）
+  LinkHelmTest.cer      测试自签证书（公钥部分）
+  部署说明.txt          本文件
+
+【运行环境要求】
+  - Windows 10/11 x64
+  - 磁盘占用：约 2 MB（无需大容量 C 盘；120GB 只是为了装编译工具链，
+    运行完全不需要）
+  - 无需安装 Build Tools / WDK / VS —— 那些只在"编译驱动"时需要
+  - 无需强制重启（除非首次开启测试签名，见下）
+
+【首次部署步骤（管理员 PowerShell）】
+  ※ 以下步骤只针对"从未配置过的新机器"。本机（已开测试签名并导入
+    证书的机器）日常使用直接运行 LinkHelm-WFP.exe 即可，无需重复任何
+    步骤、无需重启。
+
+  ※ 关于"免测试签名直接运行"：Win10/11 内核签名策略要求驱动签名链
+    信任到微软，自签证书装进信任库也只在测试签名模式下有效。要让任意
+    新机器双击直接跑，唯一正规途径是正式签名（WHQL attestation 免费、
+    需微软硬件开发者账号提交；或 EV 代码签名证书），签名后第 1 步和
+    第 2 步都省略。
+
+  1. 开启测试签名（只需一次，需要重启一次生效）：
+       bcdedit /set testsigning on
+     然后重启。
+     注：若未来用正式证书（EV/WHQL）签名驱动，则此步可完全省略。
+
+  2. 导入测试证书到信任库（两条）：
+       Import-Certificate -FilePath .\LinkHelmTest.cer -CertStoreLocation Cert:\LocalMachine\Root
+       Import-Certificate -FilePath .\LinkHelmTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
+
+  3. 把 LinkHelm-WFP.exe 和 LinkHelmWfp.sys 放在同一个目录
+     （驱动必须和 EXE 同目录，程序按 exe_dir\LinkHelmWfp.sys 寻找）。
+
+【运行】
+  - 以管理员身份运行 LinkHelm-WFP.exe，点 Connect。
+  - 程序全程自管驱动服务：自动把 .sys 暂存到 exe 目录下
+    LinkHelmRuntime\<pid>\、自动创建/启动/停止/删除服务、自动清理。
+    ★ 不要手动 sc create LinkHelmWfp——手动建的服务会因 ImagePath
+      不匹配被程序拒绝接管。
+  - 状态栏出现 connected、日志出现 ENGINE_RUNNING 即连接成功；
+    第一笔流量走通后翻为 TCP_VERIFIED。
+
+【验证数据面】
+  curl.exe -s -o NUL -w "%{http_code}" https://www.baidu.com
+  日志 STATS 行应出现 redirect>0 / ok>0 / TCP=1。
+
+【卸载】
+  程序内点 Disconnect 即完整清理（服务+暂存目录），
+  不留任何系统残留。需要彻底移除时删除本目录即可。

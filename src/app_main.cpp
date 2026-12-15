@@ -27,9 +27,11 @@
 #include "net_control.h"
 #include "tray.h"
 #include "exp_engine.h"
+#include "web_proxy.h"
 
-// One version constant for the window title and the About dialog.
-#define LH_VERSION_W L"beta0.1.0"
+// One version constant for the window title, About dialog and build identity.
+// beta0.2.4: single source of truth — bump here only.
+#define LH_VERSION_W L"beta0.2.4"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -50,7 +52,7 @@ enum class Ctl : int {
     // beta1.0.85: connection page + transfer page (pure C++ shell)
     TabConn = 200, TabShare,
     PhoneIp, PhonePort, PhoneUser, PhonePass,
-    ConnBtn, DiscBtn, ConnStatus,
+    ConnBtn, DiscBtn, WebBtn, ConnStatus,
     FtTarget, FtBrowse, FtSend, FtProgress, FtPairIp, FtPairBtn,
     UdpBtn, IcsBtn, SettingsBtn, AboutBtn, PassEye,
     FtDirBtn, FtRecvBtn, FtCancelBtn,
@@ -64,6 +66,9 @@ struct App {
     linkhelm::Tray* tray = nullptr;
     // LinkHelm-WFP: WFP connect-redirect + SOCKS5 data plane (no virtual adapter)
     std::unique_ptr<linkhelm::ExpEngine> exp;
+    // beta0.2.4: no-driver Web mode (system HTTP proxy -> phone 8081).
+    // Mutually exclusive with exp: both want the traffic path.
+    std::unique_ptr<linkhelm::WebProxy> web;
 
     HWND log_box = nullptr;
     // tabs & pages (LinkHelm-exp: Connect / Share-Transfer only)
@@ -72,7 +77,7 @@ struct App {
     // connection page
     HWND phone_ip = nullptr, phone_port = nullptr, phone_user = nullptr,
         phone_pass = nullptr;
-    HWND conn_btn = nullptr, disc_btn = nullptr, conn_status = nullptr;
+    HWND conn_btn = nullptr, disc_btn = nullptr, web_btn = nullptr, conn_status = nullptr;
     // transfer page
     HWND ft_target = nullptr, ft_browse = nullptr, ft_send = nullptr,
         ft_progress = nullptr, ft_pair_ip = nullptr, ft_pair_btn = nullptr;
@@ -96,6 +101,8 @@ struct App {
     std::atomic<bool> ics_busy{false};
     // LinkHelm-exp: connect double-click guard (engine start is not reentrant)
     std::atomic<bool> conn_busy{false};
+    // beta0.2.4: Web mode toggle guard
+    std::atomic<bool> web_busy{false};
 
     std::atomic<bool> abort_reconnect{false};
     std::atomic<bool> reconnect_busy{false};
@@ -151,7 +158,7 @@ static void LogToFileLocked(const std::wstring& line) {
         // Audit 08: every log starts with an unambiguous build identity so
         // support never mistakes a WFP log for an old exp/WinDivert log.
         std::wstring hdr =
-            L"# LinkHelm-WFP " LH_VERSION_W L" build-id=wfp-beta0.1.0 pid=" +
+            L"# LinkHelm-WFP " LH_VERSION_W L" build-id=wfp-" LH_VERSION_W L" pid=" +
             std::to_wstring(GetCurrentProcessId());
         std::string hu = Utf8(hdr);
         fwrite(hu.data(), 1, hu.size(), g_log_file);
@@ -625,12 +632,16 @@ void BuildUi(HWND hwnd) {
         460, row2 - 3, 46, 28, (int)Ctl::PassEye);
     SetPropW(g_app.pass_eye, L"lhEye", (HANDLE)1);
     y = row2 + 36;
-    g_app.conn_btn = MakeBtn(pc, TR(L"Connect", L"一键连接"),
+    g_app.conn_btn = MakeBtn(pc, TR(L"Connect", L"WFP连接"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        26, y, 270, 32, (int)Ctl::ConnBtn, true);
+        26, y, 174, 32, (int)Ctl::ConnBtn, true);
     g_app.disc_btn = MakeBtn(pc, TR(L"Disconnect", L"断开"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        306, y, 270, 32, (int)Ctl::DiscBtn);
+        208, y, 174, 32, (int)Ctl::DiscBtn);
+    // beta0.2.4: no-driver Web mode (ordinary browsers via phone 8081).
+    g_app.web_btn = MakeBtn(pc, TR(L"Web (no driver)", L"网页模式(免驱动)"),
+        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+        390, y, 186, 32, (int)Ctl::WebBtn);
     UiEnable(g_app.disc_btn, FALSE);
     y += 44;
 
@@ -1099,6 +1110,13 @@ static void ConnectWithRetry(linkhelm::ExpConfig cfg) {
         g_app.reconnect_busy.store(false);
         return;
     }
+    // beta0.2.4: WFP and Web modes are mutually exclusive — releasing the
+    // system proxy before the WFP engine takes over the traffic path.
+    if (g_app.web && g_app.web->active()) {
+        auto r = g_app.web->Disable();
+        Log(L"[web] " + r.detail);
+        g_app.web.reset();
+    }
     for (int streak = 1;; ++streak) {
         if (g_app.abort_reconnect.load() || g_app.quitting.load()) {
             Log(L"[reconnect] stopped (user disconnect / shutdown)");
@@ -1188,6 +1206,40 @@ void WorkerDisconnect() {
     UiEnable(g_app.conn_btn, TRUE);
     UiEnable(g_app.disc_btn, FALSE);
     g_app.conn_busy.store(false);
+}
+
+// beta0.2.4: toggle the no-driver Web mode. Web and WFP are mutually
+// exclusive because both want to own the system traffic path.
+static void WorkerWebToggle(std::wstring ip, int port) {
+    if (g_app.web && g_app.web->active()) {
+        // turning OFF: restore the exact original proxy
+        auto r = g_app.web->Disable();
+        Log(L"[web] " + r.detail);
+        g_app.web.reset();
+        UiText(g_app.conn_status, TR(L"Status: Web mode off", L"状态：网页模式已关闭"));
+    } else {
+        // turning ON: stop WFP engine first if it owns the path
+        if (g_app.exp) {
+            g_app.abort_reconnect.store(true);
+            g_app.connect_fail_streak.store(0);
+            for (int i = 0; i < 1200 && g_app.reconnect_busy.load(); ++i) Sleep(25);
+            StopEngineSafe();
+            Log(L"[web] WFP engine stopped (mutually exclusive with Web mode)");
+        }
+        auto web = std::make_unique<linkhelm::WebProxy>(
+            [](const std::wstring& m) { Log(m); });
+        auto r = web->Enable(ip, port);
+        Log(L"[web] " + r.reason + L": " + r.detail);
+        if (r.ok) {
+            g_app.web = std::move(web);
+            UiText(g_app.conn_status,
+                   TR(L"Status: Web mode ON (browser via phone)", L"状态：网页模式已开启（浏览器走手机）"));
+        } else {
+            UiText(g_app.conn_status,
+                   TR(L"Status: Web mode failed - see log", L"状态：网页模式失败 - 见日志"));
+        }
+    }
+    g_app.web_busy.store(false);
 }
 
 // ---- file transfer worker ----
@@ -1514,9 +1566,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     UiText(g_app.conn_status, TR(L"Status: disconnecting…", L"状态：断开中…"));
                     std::thread([] {
                         WorkerDisconnect();
+                        // beta0.2.4: Disconnect also turns off Web mode
+                        if (g_app.web && g_app.web->active()) {
+                            auto r = g_app.web->Disable();
+                            Log(L"[web] " + r.detail);
+                            g_app.web.reset();
+                        }
                         UiEnable(g_app.conn_btn, TRUE);
                         UiText(g_app.conn_status, TR(L"Status: not connected", L"状态：未连接"));
                     }).detach();
+                    return 0;
+                case (int)Ctl::WebBtn:
+                    if (g_app.web_busy.exchange(true)) return 0;
+                    {
+                        // phone IP from the UI field; HTTP proxy port is fixed 8081
+                        std::wstring ip = GetText(g_app.phone_ip);
+                        UiText(g_app.conn_status, TR(L"Status: Web mode toggling…", L"状态：网页模式切换中…"));
+                        std::thread([ip] {
+                            WorkerWebToggle(ip, linkhelm::WebProxy::kDefaultHttpPort);
+                        }).detach();
+                    }
                     return 0;
                 case (int)Ctl::FtBrowse: {
                     OPENFILENAMEW ofn{};
@@ -1890,6 +1959,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app.exp->Stop();
                 g_app.exp.reset();
             }
+            // beta0.2.4: never leave the system proxy pointing at the phone
+            if (g_app.web) {
+                auto r = g_app.web->Disable();
+                if (!r.detail.empty()) Log(L"[web] " + r.detail);
+                g_app.web.reset();
+            }
             ReleaseUiFonts();
             PostQuitMessage(0);
             return 0;
@@ -2026,7 +2101,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
             ShowWindow(prev, SW_RESTORE);
             SetForegroundWindow(prev);
         }
-        Log(L"[start] another LinkHelm-WFP beta0.1.0 instance is already "
+        Log(L"[start] another LinkHelm-WFP " LH_VERSION_W L" instance is already "
             L"running (mutex conflict). If LinkHelm-exp is also running, "
             L"do not let both data planes take over the network.");
         ShowAlreadyRunningNotice(inst, g_lang_zh);
@@ -2040,6 +2115,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
     auto slash = exe_dir.rfind(L'\\');
     if (slash != std::wstring::npos) exe_dir = exe_dir.substr(0, slash);
     g_app.workdir = exe_dir;  // linkhelm.log lives next to the exe
+
+    // beta0.2.4: if a previous process crashed while Web mode owned the
+    // system proxy, restore the exact original settings before doing anything.
+    {
+        auto r = linkhelm::WebProxy::RestoreFromCrash([](const std::wstring& m) { Log(m); });
+        (void)r;  // RestoreFromCrash logs; "no backup found" is the normal case
+    }
 
     const wchar_t* kClass = L"LinkHelmExpWindow";
     WNDCLASSEXW wc{};

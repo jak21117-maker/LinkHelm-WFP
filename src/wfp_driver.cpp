@@ -2,6 +2,10 @@
 //
 // beta0.1.0: stage-classified errors, shared-mode device open, existing
 // service ImagePath validation. See wfp_driver.h for the audit mapping.
+// beta0.2.4: full Unicode SCM + per-session staging dir under the app dir.
+//   The SYS is copied into <app dir>\LinkHelmRuntime\<pid> and loaded from
+//   there; nothing is written to System32. On Cleanup the service and the
+//   staged copy are removed so the host is left exactly as found.
 #include "wfp_driver.h"
 
 #include "../shared/linkhelm_wfp.h"
@@ -16,6 +20,55 @@ std::wstring WinErr(const wchar_t* what, DWORD e) {
     return std::wstring(what) + L" failed (Win32 error " + std::to_wstring(e) + L")";
 }
 
+std::wstring WideFromNarrow(const char* s) {
+    if (!s) return {};
+    int n = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+    std::wstring w(n ? n - 1 : 0, L'\0');
+    if (n > 1) MultiByteToWideChar(CP_ACP, 0, s, -1, &w[0], n);
+    return w;
+}
+
+// beta0.2.4: stage the SYS into a per-session directory under the app dir.
+// Returns false on failure. On success fills staged_dir/staged_sys.
+bool StageSys(const std::wstring& exe_dir, const std::wstring& src_sys,
+              std::wstring* staged_dir, std::wstring* staged_sys,
+              std::wstring* error) {
+    // Path stays under the app directory — no System32, no C:\Windows.
+    std::wstring dir = exe_dir + L"\\LinkHelmRuntime\\" +
+                       std::to_wstring(GetCurrentProcessId());
+    if (!CreateDirectoryW(dir.c_str(), nullptr)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_ALREADY_EXISTS) {
+            if (error) *error = L"PERMANENT: cannot create staging dir \"" +
+                                dir + L"\" (Win32 " + std::to_wstring(e) + L")";
+            return false;
+        }
+    }
+    std::wstring dst = dir + L"\\LinkHelmWfp.sys";
+    if (!CopyFileW(src_sys.c_str(), dst.c_str(), FALSE)) {
+        DWORD e = GetLastError();
+        if (error) *error = L"PERMANENT: cannot stage SYS to \"" + dst +
+                            L"\" (Win32 " + std::to_wstring(e) + L")";
+        RemoveDirectoryW(dir.c_str());
+        return false;
+    }
+    *staged_dir = dir;
+    *staged_sys = dst;
+    return true;
+}
+
+// case-insensitive wide path compare, tolerant of the \\?\ prefix
+bool SamePath(std::wstring a, std::wstring b) {
+    auto norm = [](std::wstring s) {
+        for (auto& c : s) c = (wchar_t)towlower((wchar_t)c);
+        if (s.size() > 4 && s.substr(0, 4) == L"\\\\?\\") s.erase(0, 4);
+        for (auto& c : s) if (c == L'/') c = L'\\';
+        while (s.size() > 1 && s.back() == L'\\') s.pop_back();
+        return s;
+    };
+    return norm(a) == norm(b);
+}
+
 }  // namespace
 
 WfpDriverController::~WfpDriverController() { Stop(); }
@@ -24,16 +77,24 @@ bool WfpDriverController::Start(const std::wstring& exe_dir, std::wstring* error
     last_stage_ = WfpDriverStage::None;
 
     // 1) The driver file must exist next to the exe. Permanent condition.
-    std::wstring sys = exe_dir + L"\\LinkHelmWfp.sys";
-    DWORD attr = GetFileAttributesW(sys.c_str());
+    std::wstring src_sys = exe_dir + L"\\LinkHelmWfp.sys";
+    DWORD attr = GetFileAttributesW(src_sys.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
         last_stage_ = WfpDriverStage::SysFileMissing;
         if (error) *error = L"PERMANENT: LinkHelmWfp.sys not found at \"" +
-                            sys + L"\". Build it with VS+WDK (see "
+                            src_sys + L"\". Build it with VS+WDK (see "
                             L"driver/linkhelmwfp/README.md) and place it "
                             L"next to the exe.";
         return false;
     }
+
+    // 1b) beta0.2.4: stage SYS into a per-session dir under the app folder.
+    //     The service ImagePath will point here, never at System32.
+    if (!StageSys(exe_dir, src_sys, &staged_dir_, &staged_sys_path_, error)) {
+        last_stage_ = WfpDriverStage::SysFileMissing;
+        return false;
+    }
+    const std::wstring& sys = staged_sys_path_;
 
     // 2) SCM (administrator). Permanent condition when denied.
     scm_ = OpenSCManagerW(nullptr, nullptr,
@@ -47,22 +108,19 @@ bool WfpDriverController::Start(const std::wstring& exe_dir, std::wstring* error
         return false;
     }
 
-    // 3) Open or create our service. If one exists with another ImagePath,
-    //    refuse to guess (audit 03: cannot assume which binary would load).
-    service_ = OpenServiceA(scm_, LINKHELM_WFP_DRIVER_SERVICE_NAME,
-                            SERVICE_ALL_ACCESS);
+    // 3) Open or create our service — all Unicode (Chinese temp paths).
+    //    If one exists with another ImagePath, refuse to guess (audit 03).
+    service_ = OpenServiceW(scm_, L"LinkHelmWfp", SERVICE_ALL_ACCESS);
     if (!service_) {
-        service_ = CreateServiceA(scm_, LINKHELM_WFP_DRIVER_SERVICE_NAME,
-                                  "LinkHelm-WFP Connect Redirect",
+        service_ = CreateServiceW(scm_, L"LinkHelmWfp",
+                                  L"LinkHelm-WFP Connect Redirect",
                                   SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
                                   SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
-                                  std::string(sys.begin(), sys.end()).c_str(),
+                                  sys.c_str(),  // staged path, Unicode-safe
                                   nullptr, nullptr, nullptr, nullptr, nullptr);
         if (!service_) {
             DWORD e = GetLastError();
             if (e == ERROR_SERVICE_EXISTS) {
-                // Rare race: another process installed it between Open and
-                // Create. Refuse to guess which binary would load.
                 last_stage_ = WfpDriverStage::ServiceImageMismatch;
                 if (error) *error = L"PERMANENT: a service named LinkHelmWfp "
                                     L"already exists with an unverified "
@@ -77,36 +135,27 @@ bool WfpDriverController::Start(const std::wstring& exe_dir, std::wstring* error
         }
         service_created_ = true;
     } else {
-        // Validate the ImagePath of the pre-existing service.
+        // Validate the ImagePath of the pre-existing service (Unicode).
         DWORD need = 0;
-        QueryServiceConfigA(service_, nullptr, 0, &need);
-        std::vector<char> buf(need);
-        QUERY_SERVICE_CONFIGA* qc =
-            reinterpret_cast<QUERY_SERVICE_CONFIGA*>(buf.data());
-        if (QueryServiceConfigA(service_, qc, (DWORD)buf.size(), &need) &&
+        QueryServiceConfigW(service_, nullptr, 0, &need);
+        std::vector<wchar_t> buf(need / sizeof(wchar_t) + 1, L'\0');
+        QUERY_SERVICE_CONFIGW* qc =
+            reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buf.data());
+        if (QueryServiceConfigW(service_, qc, (DWORD)buf.size() * sizeof(wchar_t), &need) &&
             qc->lpBinaryPathName) {
-            std::string img = qc->lpBinaryPathName;
-            // Compare case-insensitively against our exe dir.
-            std::string want(sys.begin(), sys.end());
-            auto norm = [](std::string s) {
-                for (auto& c : s) c = (char)tolower((unsigned char)c);
-                if (s.size() > 1 && s[1] == ':') s.insert(0, "\\\\?\\");
-                return s;
-            };
-            if (norm(img) != norm(want)) {
+            if (!SamePath(qc->lpBinaryPathName, sys)) {
                 last_stage_ = WfpDriverStage::ServiceImageMismatch;
-                std::wstring wimg(img.begin(), img.end());
                 if (error) *error = L"PERMANENT: an installed service named "
                                     L"LinkHelmWfp points at a different "
-                                    L"binary (" + wimg + L"). Remove it with "
-                                    L"'sc delete LinkHelmWfp' first.";
+                                    L"binary (" + std::wstring(qc->lpBinaryPathName) +
+                                    L"). Remove it with 'sc delete LinkHelmWfp' first.";
                 return false;
             }
         }
     }
 
     // 4) Start the service (already-running is fine).
-    if (!StartServiceA(service_, 0, nullptr)) {
+    if (!StartServiceW(service_, 0, nullptr)) {
         DWORD e = GetLastError();
         if (e != ERROR_SERVICE_ALREADY_RUNNING) {
             last_stage_ = WfpDriverStage::ServiceStart;
@@ -125,7 +174,9 @@ bool WfpDriverController::Start(const std::wstring& exe_dir, std::wstring* error
     service_started_ = true;
 
     // 5) Open the device. Shared mode so probes can coexist (audit 05).
-    device_ = CreateFileA(LINKHELM_WFP_DEVICE_PATH,
+    //    Device path macro is narrow ASCII; convert to wide for CreateFileW.
+    std::wstring dev_path = WideFromNarrow(LINKHELM_WFP_DEVICE_PATH);
+    device_ = CreateFileW(dev_path.c_str(),
                           GENERIC_READ | GENERIC_WRITE,
                           FILE_SHARE_READ | FILE_SHARE_WRITE,
                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
@@ -199,7 +250,7 @@ WfpDriverController::Diag WfpDriverController::Diagnose(
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (scm) {
         d.scm_ok = true;
-        SC_HANDLE svc = OpenServiceA(scm, LINKHELM_WFP_DRIVER_SERVICE_NAME,
+        SC_HANDLE svc = OpenServiceW(scm, L"LinkHelmWfp",
                                      SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
         if (svc) {
             d.service_exists = true;
@@ -207,13 +258,12 @@ WfpDriverController::Diag WfpDriverController::Diagnose(
             if (QueryServiceStatus(svc, &ss))
                 d.service_status = ss.dwCurrentState;
             DWORD need = 0;
-            QueryServiceConfigA(svc, nullptr, 0, &need);
-            std::vector<char> buf(need);
-            auto* qc = reinterpret_cast<QUERY_SERVICE_CONFIGA*>(buf.data());
-            if (QueryServiceConfigA(svc, qc, (DWORD)buf.size(), &need) &&
+            QueryServiceConfigW(svc, nullptr, 0, &need);
+            std::vector<wchar_t> buf(need / sizeof(wchar_t) + 1, L'\0');
+            auto* qc = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buf.data());
+            if (QueryServiceConfigW(svc, qc, (DWORD)buf.size() * sizeof(wchar_t), &need) &&
                 qc->lpBinaryPathName) {
-                std::string img = qc->lpBinaryPathName;
-                d.service_image.assign(img.begin(), img.end());
+                d.service_image = qc->lpBinaryPathName;
             }
             CloseServiceHandle(svc);
         }
@@ -221,7 +271,8 @@ WfpDriverController::Diag WfpDriverController::Diagnose(
     }
 
     // Shared-mode read probe of the device (no state change, no conflict).
-    HANDLE h = CreateFileA(LINKHELM_WFP_DEVICE_PATH, GENERIC_READ,
+    std::wstring dev_path = WideFromNarrow(LINKHELM_WFP_DEVICE_PATH);
+    HANDLE h = CreateFileW(dev_path.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
                            nullptr);
@@ -239,22 +290,52 @@ WfpDriverController::Diag WfpDriverController::Diagnose(
     return d;
 }
 
-void WfpDriverController::Stop() {
+// beta0.2.4: stop the service, wait for it to reach STOPPED (drain refs),
+// delete OUR service and remove OUR staged SYS + dir. Never touches a service
+// or file this controller did not create.
+void WfpDriverController::Cleanup(bool remove_service) {
+    // Close the device handle first so the driver can drain outstanding refs.
     if (device_ != INVALID_HANDLE_VALUE) {
         CloseHandle(device_);
         device_ = INVALID_HANDLE_VALUE;
     }
     if (service_ && service_started_) {
         SERVICE_STATUS st{};
-        ControlService(service_, SERVICE_CONTROL_STOP, &st);
+        if (ControlService(service_, SERVICE_CONTROL_STOP, &st)) {
+            // Wait up to ~5s for STOPPED so DeleteService succeeds.
+            for (int i = 0; i < 50 && st.dwCurrentState != SERVICE_STOPPED; ++i) {
+                Sleep(100);
+                SERVICE_STATUS cur{};
+                if (QueryServiceStatus(service_, &cur)) st = cur;
+                else break;
+            }
+        }
+        service_started_ = false;
+    }
+    // Only delete a service we created ourselves in this session.
+    if (remove_service && service_ && service_created_) {
+        DeleteService(service_);
+        service_created_ = false;
     }
     if (service_) { CloseServiceHandle(service_); service_ = nullptr; }
     if (scm_) { CloseServiceHandle(scm_); scm_ = nullptr; }
-    // A demand-start driver package is kept installed for the next session;
-    // only a service created here is recorded (never deletes other services).
-    service_created_ = false;
-    service_started_ = false;
+
+    if (remove_service && !staged_sys_path_.empty()) {
+        DeleteFileW(staged_sys_path_.c_str());
+        staged_sys_path_.clear();
+    }
+    if (remove_service && !staged_dir_.empty()) {
+        RemoveDirectoryW(staged_dir_.c_str());  // only if now empty
+        staged_dir_.clear();
+    }
     last_stage_ = WfpDriverStage::None;
+}
+
+void WfpDriverController::Stop() {
+    // Default: stop + fully clean up our own artifacts. The old behaviour of
+    // keeping the service installed across sessions is gone in beta0.2.4 —
+    // "leave no trace on the host" is the whole point of session staging.
+    Cleanup(true);
 }
 
 }  // namespace linkhelm

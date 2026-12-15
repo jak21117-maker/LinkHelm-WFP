@@ -165,11 +165,14 @@ struct EngineStats {
 };
 
 // --------------------------------------------------------------- [R12]
-// One WFP socket IOCTL query following the documented contract: when the
-// output buffer is too small the call fails with WSAEINVAL and the REQUIRED
-// size is reported through lpcbBytesReturned; retry once with that size.
-// no_data=true means the socket legitimately carries no redirect data
-// (a plain connection, e.g. loopback diagnostics).
+// One WFP socket IOCTL query. Implementation note: the two-step
+// "probe with a tiny buffer, expect WSAEINVAL + required size" contract the
+// original code assumed does NOT hold on Win11 22000 — an undersized output
+// buffer fails with WSAEFAULT (10014) and the required size is not reliably
+// reported. SIO_QUERY_WFP_CONNECTION_REDIRECT_RECORDS / _CONTEXT payloads
+// are small (a short record chain / one fixed context struct), so a single
+// query with a generous 64 KB buffer always succeeds. A plain (non-redirected)
+// socket fails with WSAEINVAL/WSAEOPNOTSUPP — that is no_data, not an error.
 struct RedirectQuery {
     bool ok = false;
     bool no_data = false;
@@ -177,44 +180,21 @@ struct RedirectQuery {
     size_t bytes = 0;
 };
 
-RedirectQuery QueryRedirectIoctl(SOCKET s, DWORD code) {
-    RedirectQuery rq;
-    uint8_t probe[8];
-    DWORD got = 0;
-    int rc = WSAIoctl(s, code, nullptr, 0, probe, sizeof(probe), &got,
-                      nullptr, nullptr);
-    if (rc == 0) {
-        if (got == 0) { rq.no_data = true; return rq; }
-        rq.ok = true;
-        rq.bytes = got;
-        return rq;   // caller re-queries for the payload
-    }
-    int e = WSAGetLastError();
-    if (e == WSAEINVAL && got > 0 && got <= 64 * 1024) {
-        // Documented insufficient-buffer result: got = required size.
-        rq.bytes = got;
-        rq.ok = true;
-        return rq;
-    }
-    if (e == WSAEINVAL && got == 0) {
-        rq.no_data = true;   // no redirect data on this socket
-        return rq;
-    }
-    rq.wsa_err = e;
-    return rq;
-}
-
 bool QueryRedirectBuffer(SOCKET s, DWORD code, std::vector<uint8_t>* out,
                          RedirectQuery* rq) {
-    RedirectQuery size_q = QueryRedirectIoctl(s, code);
-    if (!size_q.ok) { *rq = size_q; return false; }
-    if (size_q.no_data) { *rq = size_q; return false; }
-    out->assign(size_q.bytes, 0);
+    out->assign(64 * 1024, 0);
     DWORD got = 0;
     if (WSAIoctl(s, code, nullptr, 0, out->data(), (DWORD)out->size(),
-                 &got, nullptr, nullptr) != 0 || got == 0) {
-        rq->wsa_err = WSAGetLastError();
-        rq->no_data = (got == 0);
+                 &got, nullptr, nullptr) != 0) {
+        int e = WSAGetLastError();
+        rq->wsa_err = e;
+        if (e == WSAEINVAL || e == WSAEOPNOTSUPP)
+            rq->no_data = true;   // socket carries no redirect data
+        return false;
+    }
+    if (got == 0) {
+        out->clear();
+        rq->no_data = true;
         return false;
     }
     out->resize(got);
@@ -243,7 +223,10 @@ struct RelayEnv;
 // shared_ptr<RelayEnv>, so a Stop() that destroys the engine never leaves
 // a worker dereferencing a dead Impl (audit 08: detach lifecycle fix).
 struct RelayEnv {
-    std::atomic<bool> running{true};
+    // beta0.2.4 fix: was {true}, which made every fresh engine report
+    // "engine already running" at the first Start() -> connect never
+    // succeeded. Starts must begin stopped; S7 sets it true on success.
+    std::atomic<bool> running{false};
     std::string phone8;
     uint16_t phone_port_h = 8080;
     ExpAuth auth;

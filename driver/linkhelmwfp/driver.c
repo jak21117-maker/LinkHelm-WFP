@@ -32,9 +32,10 @@
  */
 #include <ntddk.h>
 #include <wdm.h>
-#include <fwpsk.h>
-#include <fwpmk.h>
+#include <wdmsec.h>   /* IoCreateDeviceSecure (WdmlibIoCreateDeviceSecure) */
 #include <ndis.h>
+#include <fwpmk.h>
+#include <fwpsk.h>
 
 #include "../../shared/linkhelm_wfp.h"
 
@@ -55,6 +56,7 @@ LH_ASSERT2(st_size, sizeof(LINKHELM_WFP_STATUS) == 32);
 /* Object identity GUIDs (values come from the shared ABI header).     */
 /* ------------------------------------------------------------------ */
 static const GUID g_provider_key   = LINKHELM_WFP_PROVIDER_KEY;
+static const GUID g_callout_key    = LINKHELM_WFP_CALLOUT_KEY;
 static const GUID g_redirect_layer = LINKHELM_FWPM_LAYER_CONNECT_REDIRECT_V4;
 
 /* ------------------------------------------------------------------ */
@@ -65,8 +67,12 @@ static const GUID g_redirect_layer = LINKHELM_FWPM_LAYER_CONNECT_REDIRECT_V4;
 static PDEVICE_OBJECT g_device = NULL;
 static PUNICODE_STRING g_registry_path = NULL;
 
-static KSPIN_LOCK g_state_lock;      /* guards registration/config changes */
+static KSPIN_LOCK g_state_lock;      /* guards short in-memory commits only */
 static BOOLEAN    g_state_lock_init = FALSE;
+/* beta0.2.4 P0-2: PASSIVE_LEVEL mutex for SET_CONFIG serialization. WFP DDI
+ * calls (RedirectHandleCreate / CalloutRegister) must NOT run under a raised
+ * IRQL spin lock; this mutex serializes callers at PASSIVE_LEVEL instead. */
+static KMUTEX    g_config_mutex;
 
 /* WFP runtime objects (all NULL/0 when not configured). */
 static HANDLE  g_redirect_handle = NULL;   /* FwpsRedirectHandleCreate0   */
@@ -97,6 +103,7 @@ static VOID NTAPI LinkHelmClassify(
     _In_ const FWPS_INCOMING_VALUES0* in_fixed_values,
     _In_ const FWPS_INCOMING_METADATA_VALUES0* in_meta_values,
     _Inout_opt_ void* layer_data,
+    _In_opt_ const void* classify_context,
     _In_ const FWPS_FILTER1* filter,
     _In_ UINT64 flow_context,
     _Inout_ FWPS_CLASSIFY_OUT0* classify_out);
@@ -159,6 +166,7 @@ static VOID NTAPI LinkHelmClassify(
     _In_ const FWPS_INCOMING_VALUES0* in_fixed_values,
     _In_ const FWPS_INCOMING_METADATA_VALUES0* in_meta_values,
     _Inout_opt_ void* layer_data,
+    _In_opt_ const void* classify_context,
     _In_ const FWPS_FILTER1* filter,
     _In_ UINT64 flow_context,
     _Inout_ FWPS_CLASSIFY_OUT0* classify_out)
@@ -166,7 +174,7 @@ static VOID NTAPI LinkHelmClassify(
     UINT64 classify_handle = 0;
     PVOID writable = NULL;
     FWPS_CONNECT_REQUEST0* request;
-    FWPS_CONNECTION_REDIRECT_STATE rstate;
+    FWPS_CONNECTION_REDIRECT_STATE rstate = FWPS_CONNECTION_NOT_REDIRECTED;
     UINT32 orig_ip_net;
     UINT16 orig_port_net;
     PVOID context;
@@ -177,18 +185,32 @@ static VOID NTAPI LinkHelmClassify(
     UNREFERENCED_PARAMETER(flow_context);
     UNREFERENCED_PARAMETER(in_fixed_values);
 
-    /* Gate 0: configured, and metadata carries what the redirect contract
-     * needs. Otherwise skip silently: no decision is claimed, so other
-     * callouts and the engine keep full control (T4-2). */
-    {
-        UINT64 flags = in_meta_values->currentMetadataValues;
-        BOOLEAN have_records =
-            (flags & FWPS_METADATA_FIELD_REDIRECT_RECORDS) &&
-            in_meta_values->redirectRecords != NULL;
-        BOOLEAN have_ctx =
-            (flags & FWPS_METADATA_FIELD_CLASSIFY_CONTEXT) &&
-            in_meta_values->classifyContext != NULL;
-        if (g_config_valid == 0 || !have_records || !have_ctx)
+    /* Gate 0: configured and classify context available. Otherwise skip
+     * silently: no decision is claimed, so other callouts and the engine
+     * keep full control (T4-2). */
+    /* FWPS_CALLOUT_CLASSIFY_FN1 (Win7+): 7 parameters — classifyContext is
+     * the 4th argument of the callback itself, NOT a member of the
+     * FWPS_INCOMING_METADATA_VALUES0 struct. */
+    /* Redirect state (T3-3, T4-3). IMPORTANT: the redirect record handle
+     * (FWPS_METADATA_FIELD_REDIRECT_RECORD_HANDLE) is only present when the
+     * connection has ALREADY been redirected at least once. A first-time,
+     * never-redirected connection carries no record — and that is exactly
+     * the connection we MUST redirect. Requiring the record here (the old
+     * Gate 0) made every first-time connection bail out: redirect=0 forever.
+     * Enum semantics per MS docs:
+     *  NOT_REDIRECTED (no record) -> we may proxy
+     *  REDIRECTED_BY_SELF        -> skip (already ours; avoid loops)
+     *  PREVIOUSLY_REDIRECTED_... -> skip (must not re-redirect)
+     *  REDIRECTED_BY_OTHER       -> we may proxy */
+    if (g_config_valid == 0 || classify_context == NULL)
+        return;
+
+    if (in_meta_values->currentMetadataValues &
+        FWPS_METADATA_FIELD_REDIRECT_RECORD_HANDLE) {
+        rstate = FwpsQueryConnectionRedirectState0(
+            in_meta_values->redirectRecords, g_redirect_handle, NULL);
+        if (rstate == FWPS_CONNECTION_REDIRECTED_BY_SELF ||
+            rstate == FWPS_CONNECTION_PREVIOUSLY_REDIRECTED_BY_SELF)
             return;
     }
 
@@ -198,20 +220,9 @@ static VOID NTAPI LinkHelmClassify(
         (ULONG)(ULONG_PTR)in_meta_values->processId == g_relay_pid)
         return;
 
-    /* Gate 2: redirect state (T3-3, T4-3). Enum semantics per MS docs:
-     *  NOT_REDIRECTED            -> we may proxy
-     *  REDIRECTED_BY_SELF        -> permit/continue (already ours)
-     *  PREVIOUSLY_REDIRECTED...  -> must not re-redirect
-     *  REDIRECTED_BY_OTHER       -> we may proxy */
-    rstate = FwpsQueryConnectionRedirectState0(
-        in_meta_values->redirectRecords, g_redirect_handle, NULL);
-    if (rstate == FWPS_CONNECTION_REDIRECTED_BY_SELF ||
-        rstate == FWPS_CONNECTION_PREVIOUSLY_REDIRECTED_BY_SELF)
-        return;
-
     /* Acquire the classify handle (required for writable layer data). */
     if (!NT_SUCCESS(FwpsAcquireClassifyHandle0(
-            (PVOID)(ULONG_PTR)in_meta_values->classifyContext,
+            (PVOID)(ULONG_PTR)classify_context,
             0, &classify_handle))) {
         InterlockedIncrement64(&g_failures);
         InterlockedExchange(&g_last_error, 1);
@@ -289,7 +300,11 @@ static VOID NTAPI LinkHelmClassify(
     classify_out->actionType = FWP_ACTION_PERMIT;
     classify_out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
     /* g_redirects already counts this redirect (used as the flow id). */
-    return;
+    /* beta0.2.4 P0-3: fall through to the single exit so the classify handle
+     * acquired above is ALWAYS released. acquired_writable is already FALSE
+     * (ownership returned to the engine after Apply), so out: will not apply
+     * the layer data a second time. */
+    goto out;
 
 out:
     if (acquired_writable) {
@@ -315,7 +330,8 @@ static NTSTATUS LinkHelmRegisterCallout(VOID)
     s_callout.classifyFn = LinkHelmClassify;
     s_callout.notifyFn = LinkHelmNotifyFn1;
     s_callout.flowDeleteFn = NULL;  /* no per-flow context retained */
-    s_callout.applicableLayer = g_redirect_layer;
+    /* FWPS_CALLOUT1 has no applicableLayer member — layer binding comes
+     * from the FWPM filter added at ALE_CONNECT_REDIRECT_V4. */
 
     status = FwpsCalloutRegister1(g_device, &s_callout, &g_callout_reg_id);
     if (NT_SUCCESS(status))
@@ -336,11 +352,21 @@ static NTSTATUS LinkHelmOnSetConfig(
     BOOLEAN need_register;
     BOOLEAN created_handle = FALSE;
     BOOLEAN registered = FALSE;
+    HANDLE local_redirect_handle = NULL;
+    UINT32 local_callout_id = 0;
 
     if (out_len < sizeof(UINT64))
         return STATUS_BUFFER_TOO_SMALL;
 
-    KeAcquireSpinLock(&g_state_lock, &old_irql);
+    /* beta0.2.4 P0-2 (IRQL contract):
+     * FwpsRedirectHandleCreate0 / FwpsCalloutRegister1 require PASSIVE_LEVEL.
+     * This DeviceIoControl dispatch already runs at PASSIVE_LEVEL, so we do
+     * ALL fallible WFP DDI work OUTSIDE any spin lock. The spin lock is held
+     * only for the tiny in-memory commit/rollback of plain fields — never
+     * across a DDI call that can raise/require IRQL. A PASSIVE_LEVEL mutex
+     * (g_config_mutex) serializes concurrent SET_CONFIG callers. */
+    KeWaitForSingleObject(&g_config_mutex, Executive, KernelMode,
+                          FALSE, NULL);
 
     need_register = g_callout_registered == 0;
 
@@ -350,16 +376,16 @@ static NTSTATUS LinkHelmOnSetConfig(
         g_relay_port == cfg_in->relay_port &&
         !need_register) {
         *callout_id_out = g_callout_reg_id;
-        goto out;
+        KeReleaseMutex(&g_config_mutex, FALSE);
+        return STATUS_SUCCESS;
     }
 
     /* One-shot redirect handle, created before any classify can redirect
-     * (T3-6: 3-argument contract). */
+     * (T3-6: 3-argument contract). Built into a LOCAL first. */
     if (g_redirect_handle == NULL) {
         status = FwpsRedirectHandleCreate0(&g_provider_key, 0,
-                                           &g_redirect_handle);
+                                           &local_redirect_handle);
         if (!NT_SUCCESS(status)) {
-            g_redirect_handle = NULL;
             InterlockedExchange(&g_last_error, 10);
             goto out;
         }
@@ -367,33 +393,38 @@ static NTSTATUS LinkHelmOnSetConfig(
     }
 
     if (need_register) {
-        status = LinkHelmRegisterCallout();
+        status = LinkHelmRegisterCallout();  /* calls FwpsCalloutRegister1 */
         if (!NT_SUCCESS(status)) {
             InterlockedExchange(&g_last_error, 11);
             goto out;
         }
         registered = TRUE;
+        local_callout_id = g_callout_reg_id;
     }
 
     /* Commit configuration only after every fallible step succeeded —
-     * no half-configured success (T3-8). */
+     * no half-configured success (T3-8). The spin lock protects only these
+     * plain assignments (classify readers see them via g_config_valid). */
+    KeAcquireSpinLock(&g_state_lock, &old_irql);
+    if (created_handle)
+        g_redirect_handle = local_redirect_handle;
     g_relay_pid = cfg_in->relay_pid;
     g_relay_port = cfg_in->relay_port;
     InterlockedExchange(&g_config_valid, 1);
     *callout_id_out = g_callout_reg_id;
+    KeReleaseSpinLock(&g_state_lock, old_irql);
+    status = STATUS_SUCCESS;
 
 out:
-    KeReleaseSpinLock(&g_state_lock, old_irql);
-
-    /* Roll back fallible steps if the commit did not happen (T3-8). */
+    /* Roll back fallible steps if the commit did not happen (T3-8).
+     * Still PASSIVE_LEVEL, still under the config mutex, no spin lock held. */
     if (!NT_SUCCESS(status)) {
         if (registered)
-            FwpsCalloutUnregisterById0(g_callout_reg_id);
-        if (created_handle && g_redirect_handle != NULL) {
-            FwpsRedirectHandleDestroy0(g_redirect_handle);
-            g_redirect_handle = NULL;
-        }
+            FwpsCalloutUnregisterById0(local_callout_id);
+        if (created_handle && local_redirect_handle != NULL)
+            FwpsRedirectHandleDestroy0(local_redirect_handle);
     }
+    KeReleaseMutex(&g_config_mutex, FALSE);
     return status;
 }
 
@@ -516,23 +547,40 @@ NTSTATUS LinkHelmDispatchDeviceControl(
 VOID LinkHelmUnload(_In_ PDRIVER_OBJECT driver_object)
 {
     UNREFERENCED_PARAMETER(driver_object);
-    /* Unregister the callout first so no new classify can run (checked,
-     * T3-9); FwpsCalloutUnregisterById0 waits for in-flight classify to
-     * drain. Then destroy the redirect handle; then delete the device. */
+    /* beta0.2.4 P0-4 (safe unload): prove the callout is gone BEFORE any
+     * irreversible teardown. FwpsCalloutUnregisterById0 drains in-flight
+     * classify callbacks. If unregister FAILS, the callout may still run and
+     * touch g_redirect_handle/g_device — destroying those now is a use-after-
+     * free / bugcheck. In that case we leave the WFP objects and device in
+     * place (the OS will keep the image loaded) and record the reason. */
+    BOOLEAN callout_gone = TRUE;
     if (g_callout_registered) {
         NTSTATUS st = FwpsCalloutUnregisterById0(g_callout_reg_id);
         if (NT_SUCCESS(st)) {
             InterlockedExchange(&g_callout_registered, 0);
             g_callout_reg_id = 0;
+        } else {
+            callout_gone = FALSE;
+            InterlockedExchange(&g_last_error, 20);  /* unregister failed */
         }
     }
+
+    if (!callout_gone) {
+        /* Do NOT destroy the redirect handle or delete the device: a live
+         * callout can still reference them. Leave diagnostics for GET_STATUS. */
+        return;
+    }
+
+    /* Callout proven gone — safe to release the rest. */
     if (g_redirect_handle != NULL) {
         FwpsRedirectHandleDestroy0(g_redirect_handle);
         g_redirect_handle = NULL;
     }
     {
         UNICODE_STRING symlink;
-        RtlInitUnicodeString(&symlink, L"\\\\.\\LinkHelmWfp");
+        /* kernel-mode object name: \DosDevices\X (NOT user-mode \\.\X -
+         * the raw \\.\ string is an invalid object path => 0xC0000033) */
+        RtlInitUnicodeString(&symlink, L"\\DosDevices\\LinkHelmWfp");
         IoDeleteSymbolicLink(&symlink);
     }
     if (g_device != NULL) {
@@ -545,6 +593,19 @@ VOID LinkHelmUnload(_In_ PDRIVER_OBJECT driver_object)
     }
 }
 
+#ifdef LINKHELM_STUB_ENTRY
+/* Diagnostic stub (TEST_MIN.bat variant D): minimal entry that only proves
+ * the image can be mapped, CI-checked, imports resolved and DriverEntry run.
+ * LinkHelmUnload is safe with all globals at zero/NULL. */
+NTSTATUS DriverEntry(
+    _In_ PDRIVER_OBJECT driver_object,
+    _In_ PUNICODE_STRING registry_path)
+{
+    UNREFERENCED_PARAMETER(registry_path);
+    driver_object->DriverUnload = LinkHelmUnload;
+    return STATUS_SUCCESS;
+}
+#else  /* real entry */
 NTSTATUS DriverEntry(
     _In_ PDRIVER_OBJECT driver_object,
     _In_ PUNICODE_STRING registry_path)
@@ -568,8 +629,13 @@ NTSTATUS DriverEntry(
     RtlCopyMemory(g_registry_path->Buffer, registry_path->Buffer,
                   registry_path->Length);
 
+    /* kernel-mode object names: \Device\X and \DosDevices\X. The user-mode
+     * form \\.\X is INVALID here - raw string has an empty component and
+     * IoCreateSymbolicLink returns 0xC0000033 (STATUS_OBJECT_NAME_INVALID),
+     * which StartService surfaces as error 123. User-mode apps still open
+     * the device with \\.\LinkHelmWfp (Win32 translates it to \GLOBAL??\). */
     RtlInitUnicodeString(&device_name, L"\\Device\\LinkHelmWfp");
-    RtlInitUnicodeString(&symlink, L"\\\\.\\LinkHelmWfp");
+    RtlInitUnicodeString(&symlink, L"\\DosDevices\\LinkHelmWfp");
 
     status = IoCreateDeviceSecure(
         driver_object,
@@ -598,6 +664,7 @@ NTSTATUS DriverEntry(
 
     KeInitializeSpinLock(&g_state_lock);
     g_state_lock_init = TRUE;
+    KeInitializeMutex(&g_config_mutex, 0);  /* PASSIVE_LEVEL config serialization */
 
     /* Separate dispatch routines (T3-7). */
     driver_object->DriverUnload = LinkHelmUnload;
@@ -608,3 +675,4 @@ NTSTATUS DriverEntry(
 
     return STATUS_SUCCESS;
 }
+#endif /* LINKHELM_STUB_ENTRY */

@@ -1,4 +1,4 @@
-# WFP migration design (beta0.1.0)
+# WFP migration design (beta0.2.4, ABI1.1 line)
 
 ## Decision
 

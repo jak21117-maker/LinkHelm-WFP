@@ -2,63 +2,94 @@
 
 An **experimental** Windows branch derived from [LinkHelm](https://github.com/jak21117-maker/LinkHelm) and
 [LinkHelm-exp](https://github.com/jak21117-maker/LinkHelm-exp). Instead of a third-party packet-capture DLL/SYS,
-it explores a small **self-built Windows Filtering Platform (WFP) kernel callout driver**, while keeping the
-original SOCKS5 / DNS / file-transfer user-mode engine and the Android phone host.
+it uses a small **self-built Windows Filtering Platform (WFP) kernel callout driver** for real connect-level
+redirection, while keeping the original SOCKS5 / DNS / file-transfer user-mode engine and the Android phone host.
 
 > **⚠ Read this before running anything.** This is a research prototype, not a finished product.
-> The kernel driver is still under active development and its stability is not guaranteed.
+> The WFP mode loads a kernel driver and is still under active development.
 > **Run the WFP mode only inside a disposable virtual machine, or on a secondary system you can afford to reset.**
 > Do not run it on your primary work machine. See [SECURITY.md](SECURITY.md) for the full risk notice.
 > The `Web (no driver)` mode does not load any kernel driver and is safe to try on a normal machine.
 
+## Stability — what was verified (2026-12-15, Windows 11 VM)
+
+beta0.2.4 passed an end-to-end acceptance run in an isolated Windows 11 VM:
+
+* **30 consecutive driver load/unload cycles — zero failures**, no kernel bugcheck, no unclean shutdown,
+  no crash dumps. **No blue screens and no system-crash risk was observed** during the entire run.
+* Full data-plane loop verified with real traffic: kernel connect-redirect → local relay → phone SOCKS5 →
+  Internet (`TCP_VERIFIED` on the first session).
+* SOCKS5 (8080) and web-proxy (8081) phone services both returned real HTTP 200 through the chain.
+* This build is **noticeably more stable than beta0.2.3**, which could crash occasionally under load.
+
+The WFP mode is still experimental and this acceptance was a bounded lab run — the recommendation to use
+a VM or a spare machine still stands.
+
 ## Repository vs. releases
 
-* `master` keeps the **beta0.1.0** source tree (Windows user-mode engine + WDK callout source + Android app).
-* The current **beta0.2.3** Windows binaries, ABI3 driver and test tools are published as a
-  [GitHub Release](https://github.com/jak21117-maker/LinkHelm-WFP/releases) asset
-  (`LinkHelm-wfp_beta0.2.3-win64.zip`). They come from the r1 source line and are **not** a drop-in
-  replacement for the `master` source tree. Build from one consistent tree only.
+* `master` carries the beta0.2.4 source line (Windows user-mode engine + WFP callout driver + Android app),
+  including all fixes verified in the 2026-12-15 acceptance run.
+* The **beta0.2.4** Windows runtime package and matching source snapshot are published as
+  [GitHub Release](https://github.com/jak21117-maker/LinkHelm-WFP/releases) assets
+  (`LinkHelm-WFP-beta0.2.4-win64.zip`, `LinkHelm-WFP-beta0.2.4-source.zip`, `SHA256SUMS.txt`).
+  Release notes contain the detailed acceptance report and machine requirements.
 
 ## How WFP is used here (brief)
 
 [WFP (Windows Filtering Platform)](https://learn.microsoft.com/windows/win32/fwp/windows-filtering-platform-start-page) is
-Microsoft's built-in kernel packet-filtering framework, not a third-party component. This project registers a small
-**callout driver** at WFP's ALE layers to redirect eligible IPv4 connections and DNS to a local user-mode relay,
-which then carries them over the existing SOCKS5 link to the phone. No virtual adapter, route change, or system DNS
-change is involved — the app only touches WFP objects it created itself. The callout is the **only** kernel-side
-piece; SOCKS5, DNS and the UI stay in user mode.
+Microsoft's built-in kernel network-filtering framework, not a third-party component. This project registers a small
+**callout driver** at WFP's ALE connect-redirect layer: eligible IPv4 connections are redirected in-kernel to a local
+user-mode relay, which carries them over the existing authenticated SOCKS5 link to the phone. No virtual adapter,
+no route change, no system DNS change — the app only touches WFP objects it created itself. The callout is the
+**only** kernel-side piece; SOCKS5, DNS and the UI stay in user mode.
 
-## What beta0.2.3 does
+## What beta0.2.4 does
 
-* **Explicit Connect**: opens the WFP device, verifies ABI3 and the r1 capability, authenticates SOCKS5,
-  verifies the upstream CONNECT, then arms a scoped IPv4 capture/re-injection lab session.
+* **Real connect-level redirect** — the driver rewrites new IPv4 connection attempts at the ALE connect-redirect
+  layer and hands the original destination to the local relay via WFP redirect context. This replaces the older
+  120-second scoped capture/re-injection lab of beta0.2.3 with a persistent, session-scoped redirect path.
+* **Fully self-managed driver service** — no manual `sc create` / install scripts. On Connect the app stages the
+  `.sys` next to it, registers the kernel service, starts it, and on Disconnect stops, deletes the service and
+  removes the staged copy, leaving the machine exactly as found.
+* **DNS loopback forwarder** — DNS is served by an explicit loopback forwarder (127.0.0.1:15353); system DNS
+  settings are never modified. Ordinary UDP/QUIC are not verified in this milestone.
 * **Web (no driver)**: silently verifies HTTPS through the phone's HTTP proxy (port 8081); no kernel driver,
-  no browser launch, no system proxy change.
-* The driver is **test-signed** and must be **installed manually** on the machine where it will run —
-  see [Driver installation](#driver-installation-you-do-it-yourself) below and the release package README.
-* WFP remains an **IPv4, private-link, 120-second scoped capture/re-injection lab**, not a completed
-  ALE migration or a proven full-system tunnel. DNS is an explicit loopback forwarder; system DNS is
-  never modified. Ordinary UDP/QUIC are not verified in this milestone.
+  no system proxy change.
+* The driver is **test-signed** (self-signed certificate shipped in the package). See
+  [Self-signing](#self-signing-one-time-per-machine) below.
 
-## Driver installation (you do it yourself)
+## Self-signing (one-time, per machine)
 
-The `.sys` file in the release is **only a file** until you register it as a kernel service on that
-machine. Kernel drivers are **per-machine**: installing in a VM does not install it on the host.
+The released `.sys` is signed with a self-signed test certificate, so a fresh machine needs a one-time setup
+(the certificate `.cer` is included in the release package):
 
 ```powershell
-# Inside the isolated VM, elevated PowerShell:
-.\scripts\Install-WfpDriver.ps1 -DriverPath .\wfp\lh_wfp_lab.sys
-.\LinkHelmProbe.exe driver        # expect [PASS] WFP ABI3 QUERY
+# Elevated PowerShell, once per machine (reboot once after this):
+bcdedit /set testsigning on
+
+# Import the shipped test certificate into the machine trust stores:
+Import-Certificate -FilePath .\LinkHelmTest.cer -CertStoreLocation Cert:\LocalMachine\Root
+Import-Certificate -FilePath .\LinkHelmTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
+
+# Then keep LinkHelm-WFP.exe and LinkHelmWfp.sys in the same folder and run the exe as administrator.
 ```
 
-If the service is not installed on the current machine, the app reports `error=1060` and tells you to
-use Web mode — that is expected, not a bug. Import `wfp/test021.cer` **only** into the isolated test machine.
+Machines that have done this once can run the app directly afterwards — no further steps, no reboot.
+The long-term path to a "double-click and run on any machine" experience is proper Microsoft signing
+(WHQL attestation is free via the hardware developer program); everything else in the package stays the same.
+
+## Phone side
+
+The Windows client pairs with the **LinkHelm-exp Android app** (the same RFC 1929 authenticated SOCKS5 host):
+download the APK from the
+[LinkHelm-exp releases](https://github.com/jak21117-maker/LinkHelm-exp/releases), start the host service on the
+phone, then point the Windows app at the phone's IP and the SOCKS5 credentials it shows.
 
 ## Repository layout
 
 ```
-src/, driver/, shared/   beta0.1.0 Windows user-mode engine + WDK callout + shared ABI
-android/                 beta0.1.0 Android phone host (Wi-Fi Direct SOCKS5)
+src/, driver/, shared/   beta0.2.4 Windows user-mode engine + WFP callout driver + shared ABI
+android/                 Android phone host (Wi-Fi Direct / LAN SOCKS5, RFC 1929)
 tests/, docs/            protocol / policy tests, migration and verification notes
 ```
 
@@ -71,8 +102,8 @@ cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_CXX_COMPILER=<mingw64>/bin/g++.
 cmake --build build --parallel
 ```
 
-Kernel callout: see `driver/linkhelmwfp/README.md` (Visual Studio + matching WDK, signed `.sys`).
-For the beta0.2.3 r1 build, use the source line that ships with the Release.
+Kernel callout: see `driver/linkhelmwfp/README.md` (VS Build Tools + matching WDK also work with the
+direct `cl`/`link` command line shipped in the release notes; the `.sys` must be signed before loading).
 
 ## Verification
 
