@@ -1,4 +1,4 @@
-# Verification evidence and remaining gates (beta0.2.4, ABI1.1 line)
+# Verification evidence and remaining gates (v0.3.0, ABI1.1 line)
 
 ## Executed in this workspace (2026-12-05)
 

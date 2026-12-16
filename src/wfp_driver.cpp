@@ -2,7 +2,7 @@
 //
 // beta0.1.0: stage-classified errors, shared-mode device open, existing
 // service ImagePath validation. See wfp_driver.h for the audit mapping.
-// beta0.2.4: full Unicode SCM + per-session staging dir under the app dir.
+// v0.3.0: full Unicode SCM + per-session staging dir under the app dir.
 //   The SYS is copied into <app dir>\LinkHelmRuntime\<pid> and loaded from
 //   there; nothing is written to System32. On Cleanup the service and the
 //   staged copy are removed so the host is left exactly as found.
@@ -20,6 +20,30 @@ std::wstring WinErr(const wchar_t* what, DWORD e) {
     return std::wstring(what) + L" failed (Win32 error " + std::to_wstring(e) + L")";
 }
 
+// v0.3.0 audit 05: create every missing parent component of a path under the
+// app directory. CreateDirectoryW creates only the leaf, so without this the
+// first run on a clean machine fails with Win32 3 (ERROR_PATH_NOT_FOUND) when
+// <appdir>\LinkHelmRuntime does not exist yet. Stops at the first component
+// that truly cannot be created; treats ERROR_ALREADY_EXISTS as success.
+bool EnsureDirChain(const std::wstring& dir) {
+    if (dir.empty()) return false;
+    size_t pos = (dir.size() >= 2 && dir[1] == L':') ? 3 : 0;  // skip "X:\"
+    for (;;) {
+        size_t next = dir.find(L'\\', pos);
+        if (next == std::wstring::npos) next = dir.size();
+        if (next > pos) {
+            const std::wstring part = dir.substr(0, next);
+            if (!CreateDirectoryW(part.c_str(), nullptr)) {
+                DWORD e = GetLastError();
+                if (e != ERROR_ALREADY_EXISTS) return false;
+            }
+        }
+        if (next == dir.size()) break;
+        pos = next + 1;
+    }
+    return true;
+}
+
 std::wstring WideFromNarrow(const char* s) {
     if (!s) return {};
     int n = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
@@ -28,21 +52,21 @@ std::wstring WideFromNarrow(const char* s) {
     return w;
 }
 
-// beta0.2.4: stage the SYS into a per-session directory under the app dir.
+// v0.3.0: stage the SYS into a per-session directory under the app dir.
 // Returns false on failure. On success fills staged_dir/staged_sys.
 bool StageSys(const std::wstring& exe_dir, const std::wstring& src_sys,
               std::wstring* staged_dir, std::wstring* staged_sys,
               std::wstring* error) {
     // Path stays under the app directory — no System32, no C:\Windows.
+    // v0.3.0: create the whole chain (<appdir>\LinkHelmRuntime\<pid>) so a
+    // clean machine with no LinkHelmRuntime folder yet works on first run.
     std::wstring dir = exe_dir + L"\\LinkHelmRuntime\\" +
                        std::to_wstring(GetCurrentProcessId());
-    if (!CreateDirectoryW(dir.c_str(), nullptr)) {
+    if (!EnsureDirChain(dir)) {
         DWORD e = GetLastError();
-        if (e != ERROR_ALREADY_EXISTS) {
-            if (error) *error = L"PERMANENT: cannot create staging dir \"" +
-                                dir + L"\" (Win32 " + std::to_wstring(e) + L")";
-            return false;
-        }
+        if (error) *error = L"PERMANENT: cannot create staging dir \"" +
+                            dir + L"\" (Win32 " + std::to_wstring(e) + L")";
+        return false;
     }
     std::wstring dst = dir + L"\\LinkHelmWfp.sys";
     if (!CopyFileW(src_sys.c_str(), dst.c_str(), FALSE)) {
@@ -88,7 +112,7 @@ bool WfpDriverController::Start(const std::wstring& exe_dir, std::wstring* error
         return false;
     }
 
-    // 1b) beta0.2.4: stage SYS into a per-session dir under the app folder.
+    // 1b) v0.3.0: stage SYS into a per-session dir under the app folder.
     //     The service ImagePath will point here, never at System32.
     if (!StageSys(exe_dir, src_sys, &staged_dir_, &staged_sys_path_, error)) {
         last_stage_ = WfpDriverStage::SysFileMissing;
@@ -110,11 +134,16 @@ bool WfpDriverController::Start(const std::wstring& exe_dir, std::wstring* error
 
     // 3) Open or create our service — all Unicode (Chinese temp paths).
     //    If one exists with another ImagePath, refuse to guess (audit 03).
-    service_ = OpenServiceW(scm_, L"LinkHelmWfp", SERVICE_ALL_ACCESS);
+    // v0.3.0 audit 05: request only the rights this controller actually uses
+    // instead of SERVICE_ALL_ACCESS (least privilege).
+    constexpr DWORD kSvcAccess =
+        SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS |
+        SERVICE_START | SERVICE_STOP | DELETE;
+    service_ = OpenServiceW(scm_, L"LinkHelmWfp", kSvcAccess);
     if (!service_) {
         service_ = CreateServiceW(scm_, L"LinkHelmWfp",
                                   L"LinkHelm-WFP Connect Redirect",
-                                  SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+                                  kSvcAccess, SERVICE_KERNEL_DRIVER,
                                   SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
                                   sys.c_str(),  // staged path, Unicode-safe
                                   nullptr, nullptr, nullptr, nullptr, nullptr);
@@ -207,20 +236,49 @@ bool WfpDriverController::Configure(uint32_t relay_pid, uint16_t relay_port_net,
     config.relay_pid = relay_pid;
     config.relay_port = relay_port_net;
     DWORD bytes = 0;
-    if (!DeviceIoControl(device_, LINKHELM_IOCTL_SET_CONFIG, &config, sizeof(config),
-                         callout_id, sizeof(*callout_id), &bytes, nullptr) ||
-        bytes < sizeof(*callout_id) || *callout_id == 0) {
-        DWORD e = GetLastError();
+    BOOL ok = DeviceIoControl(device_, LINKHELM_IOCTL_SET_CONFIG, &config,
+                              sizeof(config), callout_id, sizeof(*callout_id),
+                              &bytes, nullptr);
+    // v0.3.0 audit 05: capture GetLastError immediately on the failing call.
+    // The old code re-read it after the short-buffer check, where it could be
+    // a stale value from an unrelated earlier API.
+    DWORD e = ok ? ERROR_SUCCESS : GetLastError();
+    if (!ok || bytes < sizeof(*callout_id) || *callout_id == 0) {
         last_stage_ = WfpDriverStage::Configure;
         if (error) *error = L"PERMANENT: SET_CONFIG ioctl failed (Win32 " +
                             std::to_wstring(e) + L") — driver ABI or WFP "
                             L"registration problem.";
         return false;
     }
+    // v0.3.0 audit 05 (P1): read-only ABI handshake before committing —
+    // verify the driver reports the expected LINKHELM_WFP_VERSION. A stale
+    // or mismatched SYS must not be silently configured.
+    {
+        LINKHELM_WFP_STATUS st{};
+        DWORD st_bytes = 0;
+        if (!DeviceIoControl(device_, LINKHELM_IOCTL_GET_STATUS, nullptr, 0,
+                             &st, sizeof(st), &st_bytes, nullptr) ||
+            st_bytes < sizeof(st)) {
+            last_stage_ = WfpDriverStage::Configure;
+            if (error) *error = L"PERMANENT: GET_STATUS ABI handshake failed "
+                                L"after SET_CONFIG.";
+            return false;
+        }
+        const uint32_t expected =
+            (static_cast<uint32_t>(LINKHELM_WFP_VERSION_MAJOR) << 16) |
+            static_cast<uint32_t>(LINKHELM_WFP_VERSION_MINOR);
+        if (st.version != expected) {
+            last_stage_ = WfpDriverStage::Configure;
+            if (error) *error = L"PERMANENT: driver ABI mismatch (driver " +
+                                std::to_wstring(st.version) + L", expected " +
+                                std::to_wstring(expected) + L").";
+            return false;
+        }
+    }
     return true;
 }
 
-bool WfpDriverController::Status(uint32_t* redirects, uint32_t* failures,
+bool WfpDriverController::Status(uint64_t* redirects, uint64_t* failures,
                                  std::wstring* error) {
     if (device_ == INVALID_HANDLE_VALUE) {
         if (error) *error = L"LinkHelmWfp driver not started";
@@ -229,12 +287,14 @@ bool WfpDriverController::Status(uint32_t* redirects, uint32_t* failures,
     LINKHELM_WFP_STATUS st{};
     DWORD bytes = 0;
     if (!DeviceIoControl(device_, LINKHELM_IOCTL_GET_STATUS, nullptr, 0,
-                         &st, sizeof(st), &bytes, nullptr)) {
+                         &st, sizeof(st), &bytes, nullptr) ||
+        bytes < sizeof(st)) {
         if (error) *error = WinErr(L"GET_STATUS ioctl", GetLastError());
         return false;
     }
-    if (redirects) *redirects = static_cast<uint32_t>(st.redirects);
-    if (failures) *failures = static_cast<uint32_t>(st.failures);
+    // v0.3.0 audit 05: keep 64-bit counters (driver counters are LONG64).
+    if (redirects) *redirects = st.redirects;
+    if (failures) *failures = st.failures;
     return true;
 }
 
@@ -290,19 +350,27 @@ WfpDriverController::Diag WfpDriverController::Diagnose(
     return d;
 }
 
-// beta0.2.4: stop the service, wait for it to reach STOPPED (drain refs),
+// v0.3.0: stop the service, wait for it to reach STOPPED (drain refs),
 // delete OUR service and remove OUR staged SYS + dir. Never touches a service
 // or file this controller did not create.
-void WfpDriverController::Cleanup(bool remove_service) {
+bool WfpDriverController::Cleanup(bool remove_service) {
+    // v0.3.0 audit 05 (P0): cleanup now REPORTS success. Never delete the
+    // service or the staged SYS while the driver may still be running — the
+    // SYS is the driver's live image (ImagePath) and removing it underneath a
+    // loaded driver, or claiming "unloaded" on a STOP timeout, is unsafe.
+    bool fully_clean = true;
+
     // Close the device handle first so the driver can drain outstanding refs.
     if (device_ != INVALID_HANDLE_VALUE) {
         CloseHandle(device_);
         device_ = INVALID_HANDLE_VALUE;
     }
+
+    bool driver_stopped = true;
     if (service_ && service_started_) {
         SERVICE_STATUS st{};
         if (ControlService(service_, SERVICE_CONTROL_STOP, &st)) {
-            // Wait up to ~5s for STOPPED so DeleteService succeeds.
+            // Wait up to ~5s for STOPPED so DeleteService is safe.
             for (int i = 0; i < 50 && st.dwCurrentState != SERVICE_STOPPED; ++i) {
                 Sleep(100);
                 SERVICE_STATUS cur{};
@@ -310,30 +378,39 @@ void WfpDriverController::Cleanup(bool remove_service) {
                 else break;
             }
         }
-        service_started_ = false;
+        if (st.dwCurrentState != SERVICE_STOPPED) {
+            // Still stopping / stop failed. Keep the service and staged SYS
+            // so the live image is not removed; report incomplete cleanup.
+            driver_stopped = false;
+            fully_clean = false;
+        } else {
+            service_started_ = false;
+        }
     }
-    // Only delete a service we created ourselves in this session.
-    if (remove_service && service_ && service_created_) {
-        DeleteService(service_);
-        service_created_ = false;
+
+    // Only delete a service we created ourselves AND that is confirmed stopped.
+    if (driver_stopped && remove_service && service_ && service_created_) {
+        if (!DeleteService(service_)) fully_clean = false;
+        else service_created_ = false;
     }
     if (service_) { CloseServiceHandle(service_); service_ = nullptr; }
     if (scm_) { CloseServiceHandle(scm_); scm_ = nullptr; }
 
-    if (remove_service && !staged_sys_path_.empty()) {
-        DeleteFileW(staged_sys_path_.c_str());
-        staged_sys_path_.clear();
+    if (driver_stopped && remove_service && !staged_sys_path_.empty()) {
+        if (!DeleteFileW(staged_sys_path_.c_str())) fully_clean = false;
+        else staged_sys_path_.clear();
     }
-    if (remove_service && !staged_dir_.empty()) {
+    if (driver_stopped && remove_service && !staged_dir_.empty()) {
         RemoveDirectoryW(staged_dir_.c_str());  // only if now empty
         staged_dir_.clear();
     }
-    last_stage_ = WfpDriverStage::None;
+    if (fully_clean) last_stage_ = WfpDriverStage::None;
+    return fully_clean;
 }
 
 void WfpDriverController::Stop() {
     // Default: stop + fully clean up our own artifacts. The old behaviour of
-    // keeping the service installed across sessions is gone in beta0.2.4 —
+    // keeping the service installed across sessions is gone in v0.3.0 —
     // "leave no trace on the host" is the whole point of session staging.
     Cleanup(true);
 }

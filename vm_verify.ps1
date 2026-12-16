@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  LinkHelm-WFP beta0.2.4 VM acceptance: driver stability (no BSOD) + real network.
+  LinkHelm-WFP v0.3.0 VM acceptance: driver stability (no BSOD) + real network.
 .DESCRIPTION
   RUN INSIDE AN ISOLATED VM ONLY, AS ADMINISTRATOR. Never on the host.
   Phase 1: load/unload the driver N times, verify clean STOP and no bugcheck events.
@@ -36,7 +36,7 @@ $results = New-Object System.Collections.Generic.List[string]
 function Say { param($c='White',[string]$m) Write-Host $m -ForegroundColor $c; $script:results.Add($m) | Out-Null }
 function Hdr { param([string]$m) Write-Host ''; Say Cyan ("=== " + $m + " ===") }
 
-Say White "LinkHelm-WFP beta0.2.4 VM acceptance  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+Say White "LinkHelm-WFP v0.3.0 VM acceptance  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 Say White "VM: $((Get-CimInstance Win32_ComputerSystem).Model)  |  ScriptDir: $PSScriptRoot"
 
 # snapshot bugcheck baseline before any driver work

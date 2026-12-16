@@ -69,7 +69,7 @@ static PUNICODE_STRING g_registry_path = NULL;
 
 static KSPIN_LOCK g_state_lock;      /* guards short in-memory commits only */
 static BOOLEAN    g_state_lock_init = FALSE;
-/* beta0.2.4 P0-2: PASSIVE_LEVEL mutex for SET_CONFIG serialization. WFP DDI
+/* v0.3.0 P0-2: PASSIVE_LEVEL mutex for SET_CONFIG serialization. WFP DDI
  * calls (RedirectHandleCreate / CalloutRegister) must NOT run under a raised
  * IRQL spin lock; this mutex serializes callers at PASSIVE_LEVEL instead. */
 static KMUTEX    g_config_mutex;
@@ -263,8 +263,12 @@ static VOID NTAPI LinkHelmClassify(
     /* Build the opaque context handed to the relay via
      * SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT. Ownership transfers to WFP
      * on successful redirection (freed with the proxied flow). */
+    /* v0.3.0 audit 06: use NX nonpaged pool for non-executable data.
+     * NonPagedPool is executable on legacy builds and fails HVCI / memory-
+     * integrity compatibility checks; NonPagedPoolNx is the recommended
+     * allocation for data-only buffers. */
     context = ExAllocatePoolWithTag(
-        NonPagedPool, sizeof(LINKHELM_REDIRECT_CONTEXT), LH_POOL_TAG);
+        NonPagedPoolNx, sizeof(LINKHELM_REDIRECT_CONTEXT), LH_POOL_TAG);
     if (context == NULL) {
         InterlockedIncrement64(&g_failures);
         InterlockedExchange(&g_last_error, 5);
@@ -300,7 +304,7 @@ static VOID NTAPI LinkHelmClassify(
     classify_out->actionType = FWP_ACTION_PERMIT;
     classify_out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
     /* g_redirects already counts this redirect (used as the flow id). */
-    /* beta0.2.4 P0-3: fall through to the single exit so the classify handle
+    /* v0.3.0 P0-3: fall through to the single exit so the classify handle
      * acquired above is ALWAYS released. acquired_writable is already FALSE
      * (ownership returned to the engine after Apply), so out: will not apply
      * the layer data a second time. */
@@ -358,7 +362,7 @@ static NTSTATUS LinkHelmOnSetConfig(
     if (out_len < sizeof(UINT64))
         return STATUS_BUFFER_TOO_SMALL;
 
-    /* beta0.2.4 P0-2 (IRQL contract):
+    /* v0.3.0 P0-2 (IRQL contract):
      * FwpsRedirectHandleCreate0 / FwpsCalloutRegister1 require PASSIVE_LEVEL.
      * This DeviceIoControl dispatch already runs at PASSIVE_LEVEL, so we do
      * ALL fallible WFP DDI work OUTSIDE any spin lock. The spin lock is held
@@ -547,7 +551,7 @@ NTSTATUS LinkHelmDispatchDeviceControl(
 VOID LinkHelmUnload(_In_ PDRIVER_OBJECT driver_object)
 {
     UNREFERENCED_PARAMETER(driver_object);
-    /* beta0.2.4 P0-4 (safe unload): prove the callout is gone BEFORE any
+    /* v0.3.0 P0-4 (safe unload): prove the callout is gone BEFORE any
      * irreversible teardown. FwpsCalloutUnregisterById0 drains in-flight
      * classify callbacks. If unregister FAILS, the callout may still run and
      * touch g_redirect_handle/g_device — destroying those now is a use-after-

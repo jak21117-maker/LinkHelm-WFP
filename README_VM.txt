@@ -1,4 +1,4 @@
-LinkHelm-WFP beta0.2.4 - VM verification quick start
+LinkHelm-WFP v0.3.0 - VM verification quick start
 ====================================================
 
 0) On the HOST (outside the VM), keep this running:

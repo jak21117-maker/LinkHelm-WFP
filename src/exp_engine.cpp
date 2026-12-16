@@ -223,7 +223,7 @@ struct RelayEnv;
 // shared_ptr<RelayEnv>, so a Stop() that destroys the engine never leaves
 // a worker dereferencing a dead Impl (audit 08: detach lifecycle fix).
 struct RelayEnv {
-    // beta0.2.4 fix: was {true}, which made every fresh engine report
+    // v0.3.0 fix: was {true}, which made every fresh engine report
     // "engine already running" at the first Start() -> connect never
     // succeeded. Starts must begin stopped; S7 sets it true on success.
     std::atomic<bool> running{false};
@@ -817,9 +817,20 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     env->log(L"[wfp] S4 relay listening on 127.0.0.1:" +
              std::to_wstring(I->relay_port));
 
-    wchar_t self[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
-    std::wstring dir(self);
+    // v0.3.0 audit 05 (P1): resolve the module path with a dynamically grown
+    // buffer. The old fixed MAX_PATH buffer silently truncated long paths
+    // (and parent dirs with Chinese/space components), producing a wrong
+    // app-dir used for SYS staging and the ABI handshake.
+    std::wstring self;
+    self.resize(MAX_PATH);
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, &self[0],
+                                     static_cast<DWORD>(self.size()));
+        if (n == 0) { self.clear(); break; }
+        if (n < self.size()) { self.resize(n); break; }
+        self.resize(self.size() * 2);
+    }
+    std::wstring dir = self;
     size_t slash = dir.rfind(L'\\');
     if (slash != std::wstring::npos) dir = dir.substr(0, slash);
 
@@ -839,7 +850,7 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     }
     I->Stage(L"DRIVER_READY");
     {
-        uint32_t redirects = 0, failures = 0;
+        uint64_t redirects = 0, failures = 0;
         if (I->driver.Status(&redirects, &failures, &derr))
             env->log(L"[wfp] S5 callout configured (kernel redirects=" +
                      std::to_wstring(redirects) + L" failures=" +

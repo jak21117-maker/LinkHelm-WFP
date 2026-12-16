@@ -30,8 +30,8 @@
 #include "web_proxy.h"
 
 // One version constant for the window title, About dialog and build identity.
-// beta0.2.4: single source of truth — bump here only.
-#define LH_VERSION_W L"beta0.2.4"
+// v0.3.0: single source of truth — bump here only. Stable release (no beta).
+#define LH_VERSION_W L"v0.3.0"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -66,7 +66,7 @@ struct App {
     linkhelm::Tray* tray = nullptr;
     // LinkHelm-WFP: WFP connect-redirect + SOCKS5 data plane (no virtual adapter)
     std::unique_ptr<linkhelm::ExpEngine> exp;
-    // beta0.2.4: no-driver Web mode (system HTTP proxy -> phone 8081).
+    // v0.3.0: no-driver Web mode (system HTTP proxy -> phone 8081).
     // Mutually exclusive with exp: both want the traffic path.
     std::unique_ptr<linkhelm::WebProxy> web;
 
@@ -101,7 +101,7 @@ struct App {
     std::atomic<bool> ics_busy{false};
     // LinkHelm-exp: connect double-click guard (engine start is not reentrant)
     std::atomic<bool> conn_busy{false};
-    // beta0.2.4: Web mode toggle guard
+    // v0.3.0: Web mode toggle guard
     std::atomic<bool> web_busy{false};
 
     std::atomic<bool> abort_reconnect{false};
@@ -638,7 +638,7 @@ void BuildUi(HWND hwnd) {
     g_app.disc_btn = MakeBtn(pc, TR(L"Disconnect", L"断开"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
         208, y, 174, 32, (int)Ctl::DiscBtn);
-    // beta0.2.4: no-driver Web mode (ordinary browsers via phone 8081).
+    // v0.3.0: no-driver Web mode (ordinary browsers via phone 8081).
     g_app.web_btn = MakeBtn(pc, TR(L"Web (no driver)", L"网页模式(免驱动)"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
         390, y, 186, 32, (int)Ctl::WebBtn);
@@ -1110,7 +1110,7 @@ static void ConnectWithRetry(linkhelm::ExpConfig cfg) {
         g_app.reconnect_busy.store(false);
         return;
     }
-    // beta0.2.4: WFP and Web modes are mutually exclusive — releasing the
+    // v0.3.0: WFP and Web modes are mutually exclusive — releasing the
     // system proxy before the WFP engine takes over the traffic path.
     if (g_app.web && g_app.web->active()) {
         auto r = g_app.web->Disable();
@@ -1208,7 +1208,7 @@ void WorkerDisconnect() {
     g_app.conn_busy.store(false);
 }
 
-// beta0.2.4: toggle the no-driver Web mode. Web and WFP are mutually
+// v0.3.0: toggle the no-driver Web mode. Web and WFP are mutually
 // exclusive because both want to own the system traffic path.
 static void WorkerWebToggle(std::wstring ip, int port) {
     if (g_app.web && g_app.web->active()) {
@@ -1566,7 +1566,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     UiText(g_app.conn_status, TR(L"Status: disconnecting…", L"状态：断开中…"));
                     std::thread([] {
                         WorkerDisconnect();
-                        // beta0.2.4: Disconnect also turns off Web mode
+                        // v0.3.0: Disconnect also turns off Web mode
                         if (g_app.web && g_app.web->active()) {
                             auto r = g_app.web->Disable();
                             Log(L"[web] " + r.detail);
@@ -1959,7 +1959,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app.exp->Stop();
                 g_app.exp.reset();
             }
-            // beta0.2.4: never leave the system proxy pointing at the phone
+            // v0.3.0: never leave the system proxy pointing at the phone
             if (g_app.web) {
                 auto r = g_app.web->Disable();
                 if (!r.detail.empty()) Log(L"[web] " + r.detail);
@@ -2116,7 +2116,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
     if (slash != std::wstring::npos) exe_dir = exe_dir.substr(0, slash);
     g_app.workdir = exe_dir;  // linkhelm.log lives next to the exe
 
-    // beta0.2.4: if a previous process crashed while Web mode owned the
+    // v0.3.0: if a previous process crashed while Web mode owned the
     // system proxy, restore the exact original settings before doing anything.
     {
         auto r = linkhelm::WebProxy::RestoreFromCrash([](const std::wstring& m) { Log(m); });

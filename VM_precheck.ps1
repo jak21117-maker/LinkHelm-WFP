@@ -6,7 +6,7 @@
 $ErrorActionPreference = 'Continue'
 function Say { param($c, $m) Write-Host $m -ForegroundColor $c }
 
-Say Cyan '=== LinkHelm beta0.2.4 VM preflight ==='
+Say Cyan '=== LinkHelm v0.3.0 VM preflight ==='
 
 # RAM
 $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB, 1)

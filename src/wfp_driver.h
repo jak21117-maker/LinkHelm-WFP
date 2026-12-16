@@ -51,13 +51,17 @@ public:
     bool Configure(uint32_t relay_pid, uint16_t relay_port_net,
                    uint64_t* callout_id, std::wstring* error);
 
-    bool Status(uint32_t* redirects, uint32_t* failures, std::wstring* error);
+    // v0.3.0: 64-bit counters — driver counters are volatile LONG64.
+    bool Status(uint64_t* redirects, uint64_t* failures, std::wstring* error);
 
-    // beta0.2.4: remove the demand-start driver service and its temporary
+    // v0.3.0: remove the demand-start driver service and its temporary
     // SYS copy created by this controller. Called by Stop() by default;
     // exposed so the tray "quit & clean up" path can force it. Never touches
     // a service or file this controller did not create.
-    void Cleanup(bool remove_service);
+    // v0.3.0: returns true only when the driver is confirmed stopped and all
+    // owned service/SYS artifacts were removed. False means artifacts were
+    // deliberately retained (e.g. STOP timeout) — never claim "unloaded".
+    bool Cleanup(bool remove_service);
 
     // Read-only health report for diagnostics (no state change). Safe to
     // call at any time; does not require a successful Start().
@@ -86,7 +90,7 @@ private:
     HANDLE device_ = INVALID_HANDLE_VALUE;
     bool service_started_ = false;
     bool service_created_ = false;
-    // beta0.2.4: the SYS is staged into a per-session temp dir under the
+    // v0.3.0: the SYS is staged into a per-session temp dir under the
     // app directory (never System32). Tracked so Stop/Cleanup can remove it.
     std::wstring staged_sys_path_;
     std::wstring staged_dir_;

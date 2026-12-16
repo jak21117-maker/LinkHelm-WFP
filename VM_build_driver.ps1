@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Build + self-sign the beta0.2.4 WFP driver INSIDE THE VM, then load it once.
+  Build + self-sign the v0.3.0 WFP driver INSIDE THE VM, then load it once.
 .DESCRIPTION
   Prereqs (one time, in the VM):
     1) VM RAM >= 8GB (4GB will OOM the WDK compiler).

@@ -51,40 +51,32 @@ void WfpBackend::CleanupObjects(std::wstring* error) {
     // (audit 05/09: a leftover terminating filter could be treated as a
     // system-wide block).
     bool ok = true;
+    // v0.3.0 audit 06: clear each flag ONLY when that object was actually
+    // deleted. A failed delete keeps its flag so a later Uninstall can retry.
     if (engine_ && filter_added_) {
         DWORD rc = FwpmFilterDeleteById0(engine_, filter_id_);
-        if (rc != ERROR_SUCCESS) {
-            ok = false;
-            if (error) *error = Err(rc, L"FwpmFilterDeleteById0 (cleanup)");
-        }
+        if (rc == ERROR_SUCCESS) { filter_added_ = false; filter_id_ = 0; }
+        else { ok = false; if (error) *error = Err(rc, L"FwpmFilterDeleteById0 (cleanup)"); }
     }
     if (engine_ && callout_added_) {
         GUID key = CalloutKey();
         DWORD rc = FwpmCalloutDeleteByKey0(engine_, &key);
-        if (rc != ERROR_SUCCESS) {
-            ok = false;
-            if (error) *error = Err(rc, L"FwpmCalloutDeleteByKey0 (cleanup)");
-        }
+        if (rc == ERROR_SUCCESS) { callout_added_ = false; callout_id_ = 0; }
+        else { ok = false; if (error) *error = Err(rc, L"FwpmCalloutDeleteByKey0 (cleanup)"); }
     }
     if (engine_ && sublayer_added_) {
         GUID key = SubLayerKey();
         DWORD rc = FwpmSubLayerDeleteByKey0(engine_, &key);
-        if (rc != ERROR_SUCCESS) {
-            ok = false;
-            if (error) *error = Err(rc, L"FwpmSubLayerDeleteByKey0 (cleanup)");
-        }
+        if (rc == ERROR_SUCCESS) sublayer_added_ = false;
+        else { ok = false; if (error) *error = Err(rc, L"FwpmSubLayerDeleteByKey0 (cleanup)"); }
     }
     if (engine_ && provider_added_) {
         GUID key = ProviderKey();
         DWORD rc = FwpmProviderDeleteByKey0(engine_, &key);
-        if (rc != ERROR_SUCCESS) {
-            ok = false;
-            if (error) *error = Err(rc, L"FwpmProviderDeleteByKey0 (cleanup)");
-        }
+        if (rc == ERROR_SUCCESS) provider_added_ = false;
+        else { ok = false; if (error) *error = Err(rc, L"FwpmProviderDeleteByKey0 (cleanup)"); }
     }
-    filter_added_ = callout_added_ = sublayer_added_ = provider_added_ = false;
-    filter_id_ = callout_id_ = 0;
-    if (error && ok) error->clear();
+    if (ok && error) error->clear();
 }
 
 bool WfpBackend::Install(uint64_t callout_id, std::wstring* error) {
